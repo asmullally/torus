@@ -23,6 +23,12 @@
    - `AppendixBBatchCurator`: online $O(sr^2)$ geometric matroid batch diversity curator (`basis_atg.tor`).
    - `save_erasure_coded_checkpoint_chunked` / `recover_erasure_coded_checkpoint_chunked`: Appendix A Lemma A.4 $\mathbb{F}_{251}$ fault-tolerant checkpointing (tolerates arbitrary 2/6 shard destruction with bit-exact recovery).
 
+5. **Pretrained HuggingFace / GQA Inference Engine (`src/torus/hf_loader.py`, `src/torus/hf_infer.py`, `runtime/torus_hf_decode.c`, `runtime/torus_quant.c`)**:
+   - Pure-Python `mmap` streaming single/sharded `.safetensors` loader (`BF16`/`F16`/`F32`, zero PyTorch or `safetensors` package) + self-contained L1-resident OpenMP C11 quantizer (`torus_quant.c`).
+   - Vectorized `sm_120` decode kernels (`78` kernels total, `0` `.local` register spills across all `76` non-legacy kernels) with 2-stage Split-KV GQA attention, IEEE FP16-scale `grouped_int4` (`uint64_t` / `ld.global.nc.v4.b32`), plane-split `q6_0` (`6.50 bpw`) / `q8_0` embeddings & LM head, and a static C/CUDA-Graph decode driver (`torus_hf_decode.c`).
+   - **Split-Lattice v2 (`sl_v2_int4`, plane-split `sl_v2_int3`, `sl_v2_int2`):** Dense grouped base `Z` plus a 16-bit/entry 256-column tiled sparse dyadic tail `u16k8` (`(local_col8 << 8) | int8`, additive splitting for `|k| > 127`) and two-tier same-grid hot-tile scatter-add scheduling to eliminate massive-activation straggler-row stalls (`+69%` on `Qwen2.5-1.5B`, `254 → 430 tok/s`).
+   - Isolated-process benchmark CLI (`benchmarks/bench_hf_quant.py`) reporting exact binary MiB (`block_weights_mib`, `total_weights_mib`, `peak_live_buffers_mib`), `cuMemGetInfo_v2` peak delta, full-window and `llama.cpp`-matched second-half perplexity, and sustained CUDA-Graph decode throughput.
+
 ---
 
 ## Installation & Verification
@@ -97,11 +103,95 @@ All memory figures below are in binary **MiB** (`bytes / 2²⁰`) with explicit 
 | **TORUS-120M Packed-INT4 + CSR $2^q K$** | `64.76 MiB`* (`6.67×`) | **`88.76 MiB` (`5.14×`)** | `72.00 MiB` | **`1,419 tok/s`** | **`1,436 tok/s`** | **`1.58×`** |
 | **Llama-8B FFN Shape** (`14336 × 4096`) | `~6.8×` smaller | — | — | `71 µs` vs. `273 µs` | — | **`3.84×`** |
 
-*\*When packed directly from the live in-memory trained model using its cached `last_q_phys` (slightly more `2^q K` entries than re-estimating from the `.npz` checkpoint), block weights were `23.7 MiB` (43M) and `65.2 MiB` (120M). Independent third-party GPU reproduction and head-to-head comparisons against grouped INT4 (`g=16/32`), `AWQ`, `GPTQ`, `SpQR`, and `llama.cpp` on 1.5B–7B pretrained models are in progress.*
+*\*When packed directly from the live in-memory trained model using its cached `last_q_phys` (slightly more `2^q K` entries than re-estimating from the `.npz` checkpoint), block weights were `23.7 MiB` (43M) and `65.2 MiB` (120M). Independent third-party GPU reproduction remains welcome.*
 
 - **Training Throughput:** `63,742 tok/s` (43.0M, `T=1024`, BF16 Tensor Core FlashAttention-2 + Split-Lattice INT4 STE) and `29,600 tok/s` (119.6M, `T=512`, 2.20-epoch multi-language corpus).
 - **On-GPU `@verify(crt)` SDC Check:** `0.70 ms` (43M) / `1.07 ms` (120M `3072×768`) with 100% fault detection (including adversarial `1,000,003` and $2^{32}$ wraparound injections).
 - **Appendix A Chunked Erasure Recovery:** `478.27 MB` (119.6M, 13 `uint8` chunks, 2/6 shards wiped) recovered bit-exact (`max_diff = 0.0`) in `5.70 s`.
+
+---
+
+## Pretrained LLM Benchmarks (`Qwen2.5-1.5B / 3B / 7B`, RTX 5080 `sm_120`)
+
+All TORUS measurements below run in isolated subprocesses via `benchmarks/bench_hf_quant.py` (`960 GB/s` theoretical GDDR7 peak), calibrated strictly on `64 × 512` `WikiText-2 train` tokens (zero exposure to `WikiText-2 test`, `C4`, or `HumanEval`). Perplexity uses `146 × 2048` (`149,504` scored second-half tokens, matching `llama-perplexity -c 2048`) on WikiText-2 and `151 × 2048` on C4 validation. `llama.cpp` baselines use prebuilt CUDA 12.8 `b13331` (`sm_120`, `USE_GRAPHS=1`, `-fa 1`).
+
+```bash
+python3 benchmarks/bench_hf_quant.py \
+  --model-dir /path/to/Qwen2.5-7B --tokens-npy wikitext2_test.npy \
+  --mode sl_v2_int4 --group-size 64 --outlier-pct 0.005 \
+  --embed-mode q6_0 --hess-npz hess_qwen7b_wt2train.npz
+```
+
+### Summary vs `llama.cpp` (Static & Matched-Imatrix)
+
+*Disclosure:* Downloaded `mradermacher` GGUFs are **non-imatrix** static quants. For an apples-to-apples calibrated comparison, we also built **matched-imatrix** GGUFs with `llama-imatrix` + `llama-quantize` on the exact same `64 × 512` `WikiText-2 train` text (`1.5B` from exact `f16`; `3B` requantized from `Q8_0` via `--allow-requantize`, `Q8_0` PPL `7.2032` vs `bf16` `7.1950`). On untied `Qwen2.5-7B`, TORUS `q6_0` quantizes both `tok_emb` and `lm_head` to `Q6_0` (`844.6 MiB`), whereas `llama.cpp` pairs `Q6_K` `lm_head` with `Q4_K`/`Q3_K`/`Q2_K` `tok_emb` (`718.8` / `649.7` / `596.9 MiB`), so block-only BPW is reported alongside total weights.
+
+| Model | Config | Blk BPW | TotMiB | PkLive / ΔVRAM (MiB) | WT2 (½) | C4 (½) | Decode `@128/@512/@2048` | `%960` |
+| --- | --- | ---: | ---: | --- | ---: | ---: | --- | ---: |
+| **1.5B** | `llama.cpp f16` | — | 2949.1 | — | 8.2982 | — | `241.3 / 236.1 / 231.1` | — |
+| 1.5B | `llama.cpp Q4_K_M` (static / **imat**) | — | 934.7 | — | 8.6023 / **8.4988** | 14.7754 / **14.5616** | `410.1` / `422.1` (`@128`) | — |
+| 1.5B | `TORUS slv2_4_g32_p10_q6` | 4.718 | 917.7 | `1194.3 / 1331.1` | 8.5957 | 14.7465 | `389.4 / 382.0 / 344.9` | 38.9% |
+| 1.5B | `llama.cpp Q4_0` (static) | — | 886.0 | — | 8.9125 | 15.2255 | `534.3 / 528.5 / 517.7` | — |
+| 1.5B | `TORUS grp_sym_g32_q6_mse` | 4.503 | 884.2 | `1160.8 / 1464.9` | 8.7637 | 15.0185 | `502.0 / 501.9 / 471.0` | 49.3% |
+| 1.5B | `TORUS slv2_4_g64_p10_q6` | 4.468 | 878.8 | `1155.4 / 1298.6` | 8.6534 | 14.8460 | `406.9 / 400.2 / 373.8` | 39.1% |
+| 1.5B | `llama.cpp Q3_K_M` (static / **imat**) | — | 780.3 | — | 9.4997 / **9.0336** | 16.1387 / **15.3812** | `459.9` / `481.0` (`@128`) | — |
+| 1.5B | `TORUS slv2_3_g32_p15_q6` | 3.797 | 773.9 | `1050.5 / 1218.1` | 9.4605 | 16.1440 | `387.0 / 379.3 / 351.7` | 32.7% |
+| 1.5B | `llama.cpp Q2_K` (static / **imat**) | — | 639.3 | — | 20.0112 / **11.0931** | 32.1502 / **18.6441** | `552.9` / `555.4` (`@128`) | — |
+| 1.5B | `TORUS slv2_2_g128_p40_q6` | 2.947 | 641.2 | `917.8 / 1010.5` | 18.2987 | 32.4564 | `367.6 / 359.7 / 342.4` | 25.8% |
+| **3B** | `TORUS bf16` | 16.003 | 5886.4 | `6145.0 / 6462.4` | 7.1950 | — | `123.2 / 123.5 / 120.4` | 79.7% |
+| 3B | `llama.cpp Q4_K_M` (static / **imat**) | — | 1833.0 | — | 7.4605 / **7.3330** | — | `334.2` / `331.0` (`@128`) | — |
+| 3B | `TORUS slv2_4_g32_p10_q6` | 4.712 | 1799.8 | `2130.4 / 2292.1` | 7.4174 | — | `250.1 / 246.8 / 228.2` | 49.1% |
+| 3B | `llama.cpp Q4_0` (static) | — | 1730.6 | — | 7.8748 | — | `359.5 / 353.2 / 341.3` | — |
+| 3B | `TORUS grp_sym_g32_q6_mse` | 4.503 | 1730.4 | `2061.0 / 2324.2` | 7.5151 | — | `315.0 / 307.0 / 285.7` | 58.7% |
+| 3B | `TORUS slv2_4_g64_p10_q6` | 4.463 | 1717.4 | `2048.1 / 2196.4` | 7.4610 | — | `256.3 / 256.5 / 239.7` | 48.7% |
+| 3B | `llama.cpp Q3_K_M` (static / imat) | — | 1515.5 | — | 11.9363 / 11.0142 | — | `310.3` / `310.1` (`@128`) | — |
+| 3B | `llama.cpp IQ3_M` (imat, codebook) | — | 1413\* | — | **7.8025** | — | `339.1 / 330.4 / 319.1` | — |
+| 3B | `TORUS slv2_3_g64_p25_q6` | 3.701 | 1465.4 | `1796.1 / 2090.8` | 8.0127 | — | `238.0 / 233.0 / 219.3` | 37.8% |
+| 3B | `llama.cpp Q2_K` (static / **imat**) | — | 1208.3 | — | 21483.79 / **9.0096** | — | `362.6` / `358.1` (`@128`) | — |
+| 3B | `TORUS slv2_2_g128_p40_q6` | 2.941 | 1214.0 | `1544.7 / 1674.4` | 12.3563 | — | `228.6 / 224.0 / 213.9` | 30.2% |
+| **7B** | `llama.cpp Q8_0` | 8.502 | 7721.0 | — | 6.1500 | — | `109.2 / 108.4 / 106.6` | — |
+| 7B | `llama.cpp Q4_K_M` (static) | 4.810 | 4464.6 | — | **6.2598** | — | `175.2 / 173.5 / 168.9` | — |
+| 7B | `TORUS slv2_4_g32_p10_q6` | 4.706 | 4505.2 | `5019.0 / 5655.7` | 6.2759 | — | `143.1 / 143.8 / 138.9` | 64.6% |
+| 7B | `TORUS grp_sym_g32_q6_mse` | 4.502 | 4346.3 | `4860.0 / 5329.8` | 6.3434 | — | **`176.5 / 173.9 / 167.5`** | **75.1%** |
+| 7B | `llama.cpp Q4_0` (static) | 4.502 | 4218.9 | — | 6.3631 | — | `184.1 / 182.9 / 179.4` | — |
+| 7B | `TORUS slv2_4_g64_p05_q6` | 4.376 | 4248.6 | `4762.4 / 5301.1` | 6.3116 | — | `159.4 / 156.2 / 151.5` | 65.8% |
+| 7B | `llama.cpp Q3_K_M` (static) | 3.827 | 3625.0 | — | **6.5518** | — | `196.0 / 193.4 / 188.0` | — |
+| 7B | `TORUS slv2_3_g32_p15_q6` | 3.784 | 3788.5 | `4302.3 / 5099.7` | 6.6318 | — | `147.0 / 147.2 / 145.5` | 54.6% |
+| 7B | `llama.cpp Q2_K` (static) | 2.923 | 2867.2 | — | **8.3384** | — | `232.8 / 229.1 / 221.8` | — |
+| 7B | `TORUS slv2_2_g128_p40_q6` | 2.938 | 3130.3 | `3644.1 / 4036.4` | 8.4386 | — | `132.3 / 132.3 / 126.9` | 39.6% |
+
+*\*Reported by `llama-bench` as `1.38 GiB` (`1419.9 MiB` GGUF file size). `1.5B` `imat IQ3_M` (`735.0 MiB`): `WT2 9.1579 / C4 15.5054` (`480.4 tok/s`); `imat IQ2_M` (`567.5 MiB`): `WT2 11.8153 / C4 19.7238` (`485.7 tok/s`).*
+
+### Official `AWQ` & `GPTQ-Int4` (`Qwen2.5-1.5B-Instruct`, WT2 + Unseen C4)
+
+Official Qwen checkpoints unpacked into TORUS's BF16 engine with folded norms (originally calibrated by Qwen; TORUS calibrated strictly on `64 × 512` `WikiText-2 train`, zero C4 exposure), all sharing `bf16` tied embeddings:
+
+| Config | Blk BPW | WT2 (½) | WT2 (all) | C4 (½) | C4 (all) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `bf16` | 16.003 | 8.6755 | 9.6531 | 14.8630 | 15.3482 |
+| `official_awq_g128` | 4.160 | 9.4579 | 10.5164 | 16.0059 | 16.4702 |
+| `official_gptq_int4_g128` | 4.160 | 9.5624 | 10.7139 | 16.0459 | 16.6381 |
+| `grp_sym_g128_mse_bf16` | 4.128 | 9.5207 | 10.6324 | 16.1763 | 16.6620 |
+| `slv2_4_g128_p05_bf16` | 4.264 | **9.2024** | **10.2994** | **15.6531** | **16.1439** |
+| `grp_sym_g32_mse_bf16` | 4.503 | 9.2023 | 10.2451 | 15.7171 | 16.2243 |
+| `slv2_4_g64_p10_bf16` | 4.468 | 9.1101 | 10.1440 | 15.4741 | 15.9721 |
+
+### Functional `HumanEval` `pass@1` (`Qwen2.5-3B`, 164 Problems)
+
+Evaluated via isolated-subprocess unit-test execution (`5s` timeout, greedy 0-shot, `max_new=256` — **not** `ast.parse`):
+
+- `bf16` (`5886.4 MiB`, `86.3s`): `58/164` (`35.37%`)
+- `grp_sym_g32_q6_mse` (`1730.4 MiB`, `43.1s`): `63/164` (`38.41%`; paired vs `bf16`: `+5`, `13` gained / `8` lost)
+- `slv2_4_g64_p10_q6` (`1717.4 MiB`, `51.6s`): `66/164` (`40.24%`; paired vs `bf16`: `+8`, `13` gained / `5` lost)
+- `slv2_4_g32_p10_q6` (`1799.8 MiB`, `51.7s`): `66/164` (`40.24%`; paired vs `bf16`: `+8`, `14` gained / `6` lost)
+- `slv2_3_g32_p15_q6` (`1495.1 MiB`, `53.0s`): `50/164` (`30.49%`; paired vs `bf16`: `-8`, `10` gained / `18` lost)
+- `slv2_2_g128_p40_q6` (`1214.0 MiB`, `83.6s`): `24/164` (`14.63%`; paired vs `bf16`: `-34`, `3` gained / `37` lost)
+
+*Note: The `+5` to `+8` differences at 4-bit are not statistically significant over `bf16` on `n = 164` greedy binary trials (McNemar exact two-sided `p ≥ 0.096`); the right conclusion is that 4-bit preserves full `bf16` functional coding accuracy at `~1.7–2.0×` faster wall time and `~3.3–3.4×` smaller weights.*
+
+### Bottom Line (What Wins & What Doesn't)
+- **Where `sl_v2` wins:** Across **uniform linear PTQ** — beating strictly matched `SpQR FP16` (32 bits/outlier vs `u16k8` 16 bits/outlier on the 1.5B 32-chunk screen: `-0.04` at 4-bit, `-0.23` at 3-bit, `-9.95` at 2-bit), `grouped_int4`, `llama.cpp Q4_0` across `1.5B/3B/7B`, official `Qwen2.5-1.5B-Instruct` `AWQ`/`GPTQ-Int4` on both `WT2` and unseen `C4` (at `+0.104` bpw), non-imatrix `llama.cpp` on `1.5B/3B`, and `imat Q3_K_M` on `3B` (`8.01` vs `11.01`).
+- **Where `llama.cpp` wins:** Once given the **same** calibration via `--imatrix`, `llama.cpp`'s mixed-precision `g=16/32` double-quantized k-quants (`Q4_K_M`, `Q2_K`) and nonlinear codebook `IQ` quants (`IQ3_M`, `IQ2_M`) beat uniform `sl_v2` on `1.5B` and `3B` (and static k-quants hold a narrow edge on `7B`). On decode speed, dense zero-SDK `grp_sym_g32_q6_mse` reaches `75.1%` of `960 GB/s` on `7B` (`176.5 tok/s`, matching `Q4_K_M` `175.2 tok/s`), while sparse `sl_v2` runs at `~57–91%` of the corresponding `llama.cpp` tier on `7B` (`63.9–65.8%` of `960 GB/s` at 4-bit).
 
 ---
 

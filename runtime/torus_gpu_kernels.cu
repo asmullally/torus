@@ -2714,3 +2714,1959 @@ extern "C" __global__ void gpu_qk_norm_rope_kv_append_indirect(
         }
     }
 }
+
+
+/* ============================================================================
+ * 8. HF / GQA / BF16 / Grouped-INT4 Inference & Evaluation Kernels (Phase 1)
+ *    Supports Qwen2.5 / Llama-3 style architectures (GQA, half-split RoPE,
+ *    optional QKV bias, BF16 embeddings/LM-head, BF16 KV-cache, Dh <= 128),
+ *    conventional Grouped-INT4 (symmetric & asymmetric, BF16 scales),
+ *    on-the-fly BF16 dequantization for Tensor Core prefill, and GPU NLL.
+ * ============================================================================ */
+
+__device__ static inline float gpu_bf16_bits_to_f32(uint16_t h) {
+    union { uint32_t u; float f; } v;
+    v.u = ((uint32_t)h) << 16;
+    return v.f;
+}
+
+__device__ static inline float gpu_fp16_bits_to_f32(uint16_t h) {
+    float r;
+    asm("cvt.f32.f16 %0, %1;" : "=f"(r) : "h"(h));
+    return r;
+}
+
+__device__ static inline float gpu_exp2f_fast(float x) {
+    if (x < -126.0f) return 0.0f;
+    if (x > 126.0f) x = 126.0f;
+    float r;
+    asm("ex2.approx.f32 %0, %1;" : "=f"(r) : "f"(x));
+    return r;
+}
+
+/* Add bias vector (N,) to every row of Y: (T, N). Grid=(ceil(N/256), T, 1), Block=(256, 1, 1) */
+extern "C" __global__ void gpu_add_bias_rows_f32(
+    float * __restrict__ Y, const float * __restrict__ bias, int32_t T, int32_t N
+) {
+    int c = gpu_bid_x() * 256 + gpu_tid_x();
+    int t = gpu_bid_y();
+    if (t < T && c < N) Y[(int64_t)t * N + c] += bias[c];
+}
+
+/* Batched / single-token BF16 embedding lookup: out[t, d] = bf16(W_emb[toks[t], d]).
+ * Also serves CUDA-Graph indirect decode when called with T=1 and toks=d_state (tok_id at [0]).
+ * Grid=(ceil(D/256), T, 1), Block=(256, 1, 1) */
+extern "C" __global__ void gpu_embed_tok_bf16(
+    const uint16_t * __restrict__ W_emb, const int32_t * __restrict__ toks,
+    float * __restrict__ out, int32_t T, int32_t D
+) {
+    int d = gpu_bid_x() * 256 + gpu_tid_x();
+    int t = gpu_bid_y();
+    if (t >= T || d >= D) return;
+    int32_t tok = toks[t];
+    out[(int64_t)t * D + d] = gpu_bf16_bits_to_f32(W_emb[(int64_t)tok * D + d]);
+}
+
+/* Vectorized BF16 GEMV (4 warps/CTA = 4 output rows/CTA, 8-byte coalesced loads).
+ * Supports optional bias (nullable) and residual accumulation.
+ * Grid=(ceil(M/4), 1, 1), Block=(128, 1, 1) */
+extern "C" __global__ void gpu_bf16_gemv_f32(
+    const uint16_t * __restrict__ W_bf16,
+    const float * __restrict__ bias,
+    const float * __restrict__ x,
+    float * __restrict__ y,
+    int32_t M, int32_t K, int32_t accum
+) {
+    int tid = gpu_tid_x(), wid = tid >> 5, lane = tid & 31;
+    int m = gpu_bid_x() * 4 + wid;
+    if (m >= M) return;
+    const uint16_t *wr = W_bf16 + (int64_t)m * K;
+    float acc = 0.0f;
+    if ((K & 3) == 0) {
+        const uint64_t *w4 = (const uint64_t *)wr;
+        const gpu_f4 *x4 = (const gpu_f4 *)x;
+        int k4 = K >> 2;
+        for (int j = lane; j < k4; j += 32) {
+            uint64_t pk = w4[j];
+            gpu_f4 xv = x4[j];
+            acc += gpu_bf16_bits_to_f32((uint16_t)(pk))       * xv.x
+                 + gpu_bf16_bits_to_f32((uint16_t)(pk >> 16)) * xv.y
+                 + gpu_bf16_bits_to_f32((uint16_t)(pk >> 32)) * xv.z
+                 + gpu_bf16_bits_to_f32((uint16_t)(pk >> 48)) * xv.w;
+        }
+    } else {
+        for (int c = lane; c < K; c += 32) acc += gpu_bf16_bits_to_f32(wr[c]) * x[c];
+    }
+    acc = gpu_warp_sum(acc);
+    if (lane == 0) {
+        if (bias != (const float *)0) acc += bias[m];
+        y[m] = accum ? (y[m] + acc) : acc;
+    }
+}
+
+/* Fused BF16 Gate + Up + SwiGLU GEMV (reads x once). Grid=(ceil(M/4), 1, 1), Block=(128, 1, 1) */
+extern "C" __global__ void gpu_bf16_swiglu_gemv_f32(
+    const uint16_t * __restrict__ Wg, const uint16_t * __restrict__ Wu,
+    const float * __restrict__ x, float * __restrict__ out, int32_t M, int32_t K
+) {
+    int tid = gpu_tid_x(), wid = tid >> 5, lane = tid & 31;
+    int m = gpu_bid_x() * 4 + wid;
+    if (m >= M) return;
+    const uint16_t *gr = Wg + (int64_t)m * K;
+    const uint16_t *ur = Wu + (int64_t)m * K;
+    float ag = 0.0f, au = 0.0f;
+    if ((K & 3) == 0) {
+        const uint64_t *g4 = (const uint64_t *)gr;
+        const uint64_t *u4 = (const uint64_t *)ur;
+        const gpu_f4 *x4 = (const gpu_f4 *)x;
+        int k4 = K >> 2;
+        for (int j = lane; j < k4; j += 32) {
+            uint64_t pg = g4[j], pu = u4[j];
+            gpu_f4 xv = x4[j];
+            ag += gpu_bf16_bits_to_f32((uint16_t)(pg))       * xv.x
+                + gpu_bf16_bits_to_f32((uint16_t)(pg >> 16)) * xv.y
+                + gpu_bf16_bits_to_f32((uint16_t)(pg >> 32)) * xv.z
+                + gpu_bf16_bits_to_f32((uint16_t)(pg >> 48)) * xv.w;
+            au += gpu_bf16_bits_to_f32((uint16_t)(pu))       * xv.x
+                + gpu_bf16_bits_to_f32((uint16_t)(pu >> 16)) * xv.y
+                + gpu_bf16_bits_to_f32((uint16_t)(pu >> 32)) * xv.z
+                + gpu_bf16_bits_to_f32((uint16_t)(pu >> 48)) * xv.w;
+        }
+    } else {
+        for (int c = lane; c < K; c += 32) {
+            float xv = x[c];
+            ag += gpu_bf16_bits_to_f32(gr[c]) * xv;
+            au += gpu_bf16_bits_to_f32(ur[c]) * xv;
+        }
+    }
+    ag = gpu_warp_sum(ag);
+    au = gpu_warp_sum(au);
+    if (lane == 0) out[m] = (ag / (1.0f + gpu_expf(-ag))) * au;
+}
+
+__device__ static inline float gpu_u_to_f32_bias(uint32_t u_small, float bias) {
+    /* Exact for u_small in [0..255]: 0x4B000000 = 2^23 (LSB = 1.0); stays on FMA pipe (no XU cvt). */
+    union { uint32_t u; float f; } v;
+    v.u = 0x4B000000U | u_small;
+    return v.f - bias;
+}
+
+__device__ static inline float gpu_i8_to_f32_fast(uint32_t b_u8) {
+    union { uint32_t u; float f; } v;
+    v.u = 0x4B000000U | (b_u8 ^ 0x80U);
+    return v.f - 8388736.0f;
+}
+
+__device__ static inline float gpu_pow2_i8(int8_t e) {
+    union { uint32_t u; float f; } v;
+    v.u = (uint32_t)((int32_t)e + 127) << 23;
+    return v.f;
+}
+
+__device__ static inline uint32_t gpu_shfl_up_u32(uint32_t v, int delta) {
+    uint32_t r;
+    asm volatile("shfl.sync.up.b32 %0, %1, %2, 0x0, 0xffffffff;"
+                 : "=r"(r) : "r"(v), "r"(delta));
+    return r;
+}
+
+__device__ static inline uint32_t gpu_shfl_idx_u32(uint32_t v, int src_lane) {
+    uint32_t r;
+    asm volatile("shfl.sync.idx.b32 %0, %1, %2, 0x1f, 0xffffffff;"
+                 : "=r"(r) : "r"(v), "r"(src_lane));
+    return r;
+}
+
+__device__ static inline int gpu_ctz_pow2(int x) {
+    int s = 0;
+    while ((x & 1) == 0 && s < 30) { x >>= 1; s++; }
+    return s;
+}
+
+__device__ static inline void gpu_split_u64(uint64_t v, uint32_t &lo, uint32_t &hi) {
+    asm("mov.b64 {%0, %1}, %2;" : "=r"(lo), "=r"(hi) : "l"(v));
+}
+
+__device__ static inline float gpu_dot_u4x8_m8(uint32_t pk, gpu_f4 xa, gpu_f4 xb) {
+    return gpu_u_to_f32_bias(pk & 0xFU, 8388616.0f)         * xa.x
+         + gpu_u_to_f32_bias((pk >> 4) & 0xFU, 8388616.0f)  * xa.y
+         + gpu_u_to_f32_bias((pk >> 8) & 0xFU, 8388616.0f)  * xa.z
+         + gpu_u_to_f32_bias((pk >> 12) & 0xFU, 8388616.0f) * xa.w
+         + gpu_u_to_f32_bias((pk >> 16) & 0xFU, 8388616.0f) * xb.x
+         + gpu_u_to_f32_bias((pk >> 20) & 0xFU, 8388616.0f) * xb.y
+         + gpu_u_to_f32_bias((pk >> 24) & 0xFU, 8388616.0f) * xb.z
+         + gpu_u_to_f32_bias((pk >> 28) & 0xFU, 8388616.0f) * xb.w;
+}
+
+__device__ static inline float gpu_sum_f4x2(gpu_f4 xa, gpu_f4 xb) {
+    return (xa.x + xa.y) + (xa.z + xa.w) + (xb.x + xb.y) + (xb.z + xb.w);
+}
+
+/* Conventional Grouped-INT4 GEMV (symmetric [-8..+7] or asymmetric [0..15], IEEE FP16 scales).
+ * Uses `uint64_t` (16 INT4/lane = 256B/warp) + power-of-2 shift indexing + FMA-pipe nibble unpack
+ * on the common fast path (zero integer division in the inner loop).
+ * Grid=(ceil(M/4), 1, 1), Block=(128, 1, 1) */
+extern "C" __global__ void gpu_grouped_int4_gemv_f32(
+    const uint8_t * __restrict__ W_pk,
+    const uint16_t * __restrict__ scales_bf16,
+    const uint16_t * __restrict__ zeros_bf16,
+    const float * __restrict__ bias,
+    const float * __restrict__ x,
+    float * __restrict__ y,
+    int32_t M, int32_t K, int32_t group_size, int32_t has_zero, int32_t accum
+) {
+    int tid = gpu_tid_x(), wid = tid >> 5, lane = tid & 31;
+    int m = gpu_bid_x() * 4 + wid;
+    if (m >= M) return;
+    int n_groups = K / group_size;
+    const uint8_t *wrow = W_pk + (int64_t)m * (K >> 1);
+    const uint16_t *srow = scales_bf16 + (int64_t)m * n_groups;
+    const uint16_t *zrow = has_zero ? (zeros_bf16 + (int64_t)m * n_groups) : (const uint16_t *)0;
+    int gs_pow2 = (group_size >= 16) && ((group_size & (group_size - 1)) == 0);
+
+    float acc = 0.0f;
+    if (!has_zero && (K & 15) == 0 && gs_pow2) {
+        const uint64_t *wp64 = (const uint64_t *)wrow;
+        const gpu_f4 *x4 = (const gpu_f4 *)x;
+        int n_words = K >> 4;
+        int shift = gpu_ctz_pow2(group_size >> 4);
+        for (int w = lane; w < n_words; w += 32) {
+            uint32_t lo, hi;
+            gpu_split_u64(wp64[w], lo, hi);
+            float sc = gpu_fp16_bits_to_f32(srow[w >> shift]);
+            int xb_i = w << 2;
+            float d = gpu_dot_u4x8_m8(lo, x4[xb_i], x4[xb_i + 1])
+                    + gpu_dot_u4x8_m8(hi, x4[xb_i + 2], x4[xb_i + 3]);
+            acc += sc * d;
+        }
+    } else if (has_zero && (K & 15) == 0 && gs_pow2) {
+        const uint64_t *wp64 = (const uint64_t *)wrow;
+        const gpu_f4 *x4 = (const gpu_f4 *)x;
+        int n_words = K >> 4;
+        int shift = gpu_ctz_pow2(group_size >> 4);
+        for (int w = lane; w < n_words; w += 32) {
+            uint32_t lo, hi;
+            gpu_split_u64(wp64[w], lo, hi);
+            int g = w >> shift;
+            float sc = gpu_fp16_bits_to_f32(srow[g]);
+            float zp_m8 = gpu_fp16_bits_to_f32(zrow[g]) - 8.0f;
+            int xb_i = w << 2;
+            gpu_f4 a0 = x4[xb_i], a1 = x4[xb_i + 1], a2 = x4[xb_i + 2], a3 = x4[xb_i + 3];
+            float d = gpu_dot_u4x8_m8(lo, a0, a1) + gpu_dot_u4x8_m8(hi, a2, a3);
+            float sx = gpu_sum_f4x2(a0, a1) + gpu_sum_f4x2(a2, a3);
+            acc += sc * (d - zp_m8 * sx);
+        }
+    } else if ((K & 7) == 0 && (group_size & 7) == 0 && group_size >= 8) {
+        const uint32_t *wp32 = (const uint32_t *)wrow;
+        const gpu_f4 *x4 = (const gpu_f4 *)x;
+        int n_words = K >> 3;
+        int words_per_grp = group_size >> 3;
+        for (int w = lane; w < n_words; w += 32) {
+            uint32_t pk = wp32[w];
+            int g = w / words_per_grp;
+            float sc = gpu_fp16_bits_to_f32(srow[g]);
+            float zp = has_zero ? gpu_fp16_bits_to_f32(zrow[g]) : 8.0f;
+            gpu_f4 xa = x4[w << 1];
+            gpu_f4 xb = x4[(w << 1) | 1];
+            float dot_q = (float)(pk & 0xFU)         * xa.x
+                        + (float)((pk >> 4) & 0xFU)  * xa.y
+                        + (float)((pk >> 8) & 0xFU)  * xa.z
+                        + (float)((pk >> 12) & 0xFU) * xa.w
+                        + (float)((pk >> 16) & 0xFU) * xb.x
+                        + (float)((pk >> 20) & 0xFU) * xb.y
+                        + (float)((pk >> 24) & 0xFU) * xb.z
+                        + (float)((pk >> 28) & 0xFU) * xb.w;
+            float sum_x = (xa.x + xa.y) + (xa.z + xa.w) + (xb.x + xb.y) + (xb.z + xb.w);
+            acc += sc * (dot_q - zp * sum_x);
+        }
+    } else {
+        int half_k = K >> 1;
+        for (int b = lane; b < half_k; b += 32) {
+            uint8_t pk = wrow[b];
+            int c0 = b << 1, c1 = c0 + 1;
+            int g0 = c0 / group_size, g1 = c1 / group_size;
+            float s0 = gpu_fp16_bits_to_f32(srow[g0]);
+            float s1 = gpu_fp16_bits_to_f32(srow[g1]);
+            float z0 = has_zero ? gpu_fp16_bits_to_f32(zrow[g0]) : 8.0f;
+            float z1 = has_zero ? gpu_fp16_bits_to_f32(zrow[g1]) : 8.0f;
+            acc += s0 * ((float)(pk & 0xFU) - z0) * x[c0]
+                 + s1 * ((float)((pk >> 4) & 0xFU) - z1) * x[c1];
+        }
+    }
+    acc = gpu_warp_sum(acc);
+    if (lane == 0) {
+        if (bias != (const float *)0) acc += bias[m];
+        y[m] = accum ? (y[m] + acc) : acc;
+    }
+}
+
+/* Fused Grouped-INT4 Gate + Up + SwiGLU GEMV (reads x once, IEEE FP16 scales).
+ * Grid=(ceil(M/4), 1, 1), Block=(128, 1, 1) */
+extern "C" __global__ void gpu_grouped_int4_swiglu_gemv_f32(
+    const uint8_t * __restrict__ Wg_pk, const uint16_t * __restrict__ sg, const uint16_t * __restrict__ zg,
+    const uint8_t * __restrict__ Wu_pk, const uint16_t * __restrict__ su, const uint16_t * __restrict__ zu,
+    const float * __restrict__ x, float * __restrict__ out,
+    int32_t M, int32_t K, int32_t group_size, int32_t has_zero
+) {
+    int tid = gpu_tid_x(), wid = tid >> 5, lane = tid & 31;
+    int m = gpu_bid_x() * 4 + wid;
+    if (m >= M) return;
+    int n_groups = K / group_size;
+    const uint8_t *wgr = Wg_pk + (int64_t)m * (K >> 1);
+    const uint8_t *wur = Wu_pk + (int64_t)m * (K >> 1);
+    const uint16_t *sgr = sg + (int64_t)m * n_groups;
+    const uint16_t *sur = su + (int64_t)m * n_groups;
+    const uint16_t *zgr = has_zero ? (zg + (int64_t)m * n_groups) : (const uint16_t *)0;
+    const uint16_t *zur = has_zero ? (zu + (int64_t)m * n_groups) : (const uint16_t *)0;
+
+    float ag = 0.0f, au = 0.0f;
+    int gs_pow2 = (group_size >= 16) && ((group_size & (group_size - 1)) == 0);
+    if (!has_zero && (K & 15) == 0 && gs_pow2) {
+        const uint64_t *gp64 = (const uint64_t *)wgr;
+        const uint64_t *up64 = (const uint64_t *)wur;
+        const gpu_f4 *x4 = (const gpu_f4 *)x;
+        int n_words = K >> 4;
+        int shift = gpu_ctz_pow2(group_size >> 4);
+        for (int w = lane; w < n_words; w += 32) {
+            uint32_t gl, gh, ul, uh;
+            gpu_split_u64(gp64[w], gl, gh);
+            gpu_split_u64(up64[w], ul, uh);
+            int g = w >> shift;
+            float scg = gpu_fp16_bits_to_f32(sgr[g]);
+            float scu = gpu_fp16_bits_to_f32(sur[g]);
+            int xb_i = w << 2;
+            gpu_f4 a0 = x4[xb_i], a1 = x4[xb_i + 1];
+            float dg = gpu_dot_u4x8_m8(gl, a0, a1);
+            float du = gpu_dot_u4x8_m8(ul, a0, a1);
+            a0 = x4[xb_i + 2]; a1 = x4[xb_i + 3];
+            dg += gpu_dot_u4x8_m8(gh, a0, a1);
+            du += gpu_dot_u4x8_m8(uh, a0, a1);
+            ag += scg * dg;
+            au += scu * du;
+        }
+    } else if ((K & 7) == 0 && (group_size & 7) == 0 && group_size >= 8) {
+        const uint32_t *gp32 = (const uint32_t *)wgr;
+        const uint32_t *up32 = (const uint32_t *)wur;
+        const gpu_f4 *x4 = (const gpu_f4 *)x;
+        int n_words = K >> 3;
+        int words_per_grp = group_size >> 3;
+        for (int w = lane; w < n_words; w += 32) {
+            uint32_t pg = gp32[w], pu = up32[w];
+            int g = w / words_per_grp;
+            float scg = gpu_fp16_bits_to_f32(sgr[g]);
+            float scu = gpu_fp16_bits_to_f32(sur[g]);
+            float zpg = has_zero ? gpu_fp16_bits_to_f32(zgr[g]) : 8.0f;
+            float zpu = has_zero ? gpu_fp16_bits_to_f32(zur[g]) : 8.0f;
+            gpu_f4 xa = x4[w << 1];
+            gpu_f4 xb = x4[(w << 1) | 1];
+            float sum_x = (xa.x + xa.y) + (xa.z + xa.w) + (xb.x + xb.y) + (xb.z + xb.w);
+            float dqg = (float)(pg & 0xFU)         * xa.x + (float)((pg >> 4) & 0xFU)  * xa.y
+                      + (float)((pg >> 8) & 0xFU)  * xa.z + (float)((pg >> 12) & 0xFU) * xa.w
+                      + (float)((pg >> 16) & 0xFU) * xb.x + (float)((pg >> 20) & 0xFU) * xb.y
+                      + (float)((pg >> 24) & 0xFU) * xb.z + (float)((pg >> 28) & 0xFU) * xb.w;
+            float dqu = (float)(pu & 0xFU)         * xa.x + (float)((pu >> 4) & 0xFU)  * xa.y
+                      + (float)((pu >> 8) & 0xFU)  * xa.z + (float)((pu >> 12) & 0xFU) * xa.w
+                      + (float)((pu >> 16) & 0xFU) * xb.x + (float)((pu >> 20) & 0xFU) * xb.y
+                      + (float)((pu >> 24) & 0xFU) * xb.z + (float)((pu >> 28) & 0xFU) * xb.w;
+            ag += scg * (dqg - zpg * sum_x);
+            au += scu * (dqu - zpu * sum_x);
+        }
+    } else {
+        int half_k = K >> 1;
+        for (int b = lane; b < half_k; b += 32) {
+            uint8_t pg = wgr[b], pu = wur[b];
+            int c0 = b << 1, c1 = c0 + 1;
+            int g0 = c0 / group_size, g1 = c1 / group_size;
+            float x0 = x[c0], x1 = x[c1];
+            ag += gpu_fp16_bits_to_f32(sgr[g0]) * ((float)(pg & 0xFU) - (has_zero ? gpu_fp16_bits_to_f32(zgr[g0]) : 8.0f)) * x0
+                + gpu_fp16_bits_to_f32(sgr[g1]) * ((float)((pg >> 4) & 0xFU) - (has_zero ? gpu_fp16_bits_to_f32(zgr[g1]) : 8.0f)) * x1;
+            au += gpu_fp16_bits_to_f32(sur[g0]) * ((float)(pu & 0xFU) - (has_zero ? gpu_fp16_bits_to_f32(zur[g0]) : 8.0f)) * x0
+                + gpu_fp16_bits_to_f32(sur[g1]) * ((float)((pu >> 4) & 0xFU) - (has_zero ? gpu_fp16_bits_to_f32(zur[g1]) : 8.0f)) * x1;
+        }
+    }
+    ag = gpu_warp_sum(ag);
+    au = gpu_warp_sum(au);
+    if (lane == 0) out[m] = (ag / (1.0f + gpu_expf(-ag))) * au;
+}
+
+/* Dequantize Grouped-INT4 (FP16 scales) -> BF16 scratch (M, K) for Tensor Core prefill.
+ * Grid=(ceil((M*(K/2))/256), 1, 1), Block=(256, 1, 1) */
+extern "C" __global__ void gpu_grouped_int4_dequant_bf16(
+    const uint8_t * __restrict__ W_pk,
+    const uint16_t * __restrict__ scales_bf16,
+    const uint16_t * __restrict__ zeros_bf16,
+    uint16_t * __restrict__ W_out,
+    int32_t M, int32_t K, int32_t group_size, int32_t has_zero
+) {
+    int64_t idx = (int64_t)gpu_bid_x() * 256 + gpu_tid_x();
+    int64_t half_k = K >> 1;
+    if (idx >= (int64_t)M * half_k) return;
+    int32_t m = (int32_t)(idx / half_k);
+    int32_t c0 = (int32_t)(idx - (int64_t)m * half_k) << 1;
+    int32_t n_groups = K / group_size;
+    int32_t g0 = c0 / group_size;
+    int32_t g1 = (c0 + 1) / group_size;
+    uint8_t pk = W_pk[idx];
+    float s0 = gpu_fp16_bits_to_f32(scales_bf16[(int64_t)m * n_groups + g0]);
+    float s1 = (g1 == g0) ? s0 : gpu_fp16_bits_to_f32(scales_bf16[(int64_t)m * n_groups + g1]);
+    float z0 = has_zero ? gpu_fp16_bits_to_f32(zeros_bf16[(int64_t)m * n_groups + g0]) : 8.0f;
+    float z1 = has_zero ? ((g1 == g0) ? z0 : gpu_fp16_bits_to_f32(zeros_bf16[(int64_t)m * n_groups + g1])) : 8.0f;
+    float v0 = s0 * ((float)(pk & 0xFU) - z0);
+    float v1 = s1 * ((float)((pk >> 4) & 0xFU) - z1);
+    ((uint32_t *)W_out)[idx] = gpu_f32x2_to_bf16x2(v0, v1);
+}
+
+/* Dequantize Split-Lattice INT4 + CSR 2^q K -> BF16 scratch (M, K) for Tensor Core prefill.
+ * One CTA per row: zero global read-back, exact FP32 sum before BF16 cast on CSR entries.
+ * Grid=(M, 1, 1), Block=(256, 1, 1) */
+extern "C" __global__ void gpu_split_lattice_dequant_bf16(
+    const uint8_t * __restrict__ W_pk,
+    const float * __restrict__ scales,
+    const int32_t * __restrict__ k_row_ptr,
+    const uint32_t * __restrict__ k_col_val,
+    uint16_t * __restrict__ W_out,
+    int32_t M, int32_t K, float q_phys, int32_t has_k
+) {
+    int m = gpu_bid_x();
+    if (m >= M) return;
+    int tid = gpu_tid_x();
+    int half_k = K >> 1;
+    const uint8_t *wrow = W_pk + (int64_t)m * half_k;
+    uint16_t *orow = W_out + (int64_t)m * K;
+    uint32_t *orow32 = (uint32_t *)orow;
+    float sc = scales[m];
+
+    for (int b = tid; b < half_k; b += 256) {
+        uint8_t pk = wrow[b];
+        float v0 = (float)((int)(pk & 0xFU) - 8) * sc;
+        float v1 = (float)((int)((pk >> 4) & 0xFU) - 8) * sc;
+        orow32[b] = gpu_f32x2_to_bf16x2(v0, v1);
+    }
+    if (has_k) {
+        gpu_syncthreads();
+        int p0 = k_row_ptr[m];
+        int p1 = k_row_ptr[m + 1];
+        for (int idx = p0 + tid; idx < p1; idx += 256) {
+            uint32_t e = k_col_val[idx];
+            int col = (int)(e >> 8);
+            int kv = (int)(int8_t)(e & 0xFFU);
+            uint8_t pk = wrow[col >> 1];
+            int nib = (col & 1) ? (int)((pk >> 4) & 0xFU) : (int)(pk & 0xFU);
+            float val = (float)(nib - 8) * sc + (float)kv * q_phys;
+            orow[col] = gpu_f32_to_bf16(val);
+        }
+    }
+}
+
+/* HuggingFace half-split RoPE (pairs (d, d+Dh/2)) + BF16 GQA KV-cache write.
+ * Uses precomputed float64->float32 cos_tab/sin_tab of shape (max_T, Dh/2).
+ *   Q: (T, H*Dh) FP32 (in-place), K/V: (T, H_kv*Dh) FP32
+ *   K_cache/V_cache: (H_kv, max_T, Dh) BF16
+ * Grid=(T, H, 1), Block=(64, 1, 1)  (requires even Dh <= 128) */
+extern "C" __global__ void gpu_rope_half_kv_write_gqa(
+    float * __restrict__ Q,
+    const float * __restrict__ K,
+    const float * __restrict__ V,
+    uint16_t * __restrict__ K_cache,
+    uint16_t * __restrict__ V_cache,
+    const float * __restrict__ cos_tab,
+    const float * __restrict__ sin_tab,
+    int32_t T, int32_t start_pos, int32_t H, int32_t H_kv, int32_t Dh, int32_t max_T
+) {
+    int t = gpu_bid_x();
+    int h = gpu_bid_y();
+    int d = gpu_tid_x();
+    int half = Dh >> 1;
+    if (t >= T || h >= H || d >= half) return;
+    int pos = start_pos + t;
+    if (pos < 0 || pos >= max_T) return;
+
+    float cs = cos_tab[(int64_t)pos * half + d];
+    float sn = sin_tab[(int64_t)pos * half + d];
+
+    int64_t qoff = ((int64_t)t * H + h) * Dh + d;
+    float q0 = Q[qoff];
+    float q1 = Q[qoff + half];
+    Q[qoff]        = q0 * cs - q1 * sn;
+    Q[qoff + half] = q1 * cs + q0 * sn;
+
+    if (h < H_kv) {
+        int64_t koff = ((int64_t)t * H_kv + h) * Dh + d;
+        float k0 = K[koff];
+        float k1 = K[koff + half];
+        int64_t dst = (((int64_t)h * max_T + pos) * Dh) + d;
+        K_cache[dst]        = gpu_f32_to_bf16(k0 * cs - k1 * sn);
+        K_cache[dst + half] = gpu_f32_to_bf16(k1 * cs + k0 * sn);
+        V_cache[dst]        = gpu_f32_to_bf16(V[koff]);
+        V_cache[dst + half] = gpu_f32_to_bf16(V[koff + half]);
+    }
+}
+
+/* Indirect single-token variant (pos = d_state[1]) for static CUDA-Graph capture.
+ * Grid=(H, 1, 1), Block=(64, 1, 1) */
+extern "C" __global__ void gpu_rope_half_kv_write_gqa_indirect(
+    float * __restrict__ Q,
+    const float * __restrict__ K,
+    const float * __restrict__ V,
+    uint16_t * __restrict__ K_cache,
+    uint16_t * __restrict__ V_cache,
+    const float * __restrict__ cos_tab,
+    const float * __restrict__ sin_tab,
+    const int32_t * __restrict__ d_state,
+    int32_t H, int32_t H_kv, int32_t Dh, int32_t max_T
+) {
+    int h = gpu_bid_x();
+    int d = gpu_tid_x();
+    int half = Dh >> 1;
+    int pos = d_state[1];
+    if (h >= H || d >= half || pos < 0 || pos >= max_T) return;
+
+    float cs = cos_tab[(int64_t)pos * half + d];
+    float sn = sin_tab[(int64_t)pos * half + d];
+
+    int64_t qoff = (int64_t)h * Dh + d;
+    float q0 = Q[qoff];
+    float q1 = Q[qoff + half];
+    Q[qoff]        = q0 * cs - q1 * sn;
+    Q[qoff + half] = q1 * cs + q0 * sn;
+
+    if (h < H_kv) {
+        int64_t koff = (int64_t)h * Dh + d;
+        float k0 = K[koff];
+        float k1 = K[koff + half];
+        int64_t dst = (((int64_t)h * max_T + pos) * Dh) + d;
+        K_cache[dst]        = gpu_f32_to_bf16(k0 * cs - k1 * sn);
+        K_cache[dst + half] = gpu_f32_to_bf16(k1 * cs + k0 * sn);
+        V_cache[dst]        = gpu_f32_to_bf16(V[koff]);
+        V_cache[dst + half] = gpu_f32_to_bf16(V[koff + half]);
+    }
+}
+
+/* Tiled Online-Softmax Causal GQA FlashAttention Forward (supports chunked prefill & Dh <= 128).
+ * Reads Q: (T_q, H*Dh) FP32, K_cache/V_cache: (H_kv, max_T, Dh) BF16 -> O: (T_q, H*Dh) FP32.
+ * Grid=(ceil(T_q/8), H, 1), Block=(256, 1, 1)  (16.9 KB BF16 SMEM, 0 atomics) */
+extern "C" __global__ void gpu_gqa_causal_attn_fwd_bf16kv(
+    const float * __restrict__ Q,
+    const uint16_t * __restrict__ K_cache,
+    const uint16_t * __restrict__ V_cache,
+    float * __restrict__ O,
+    int32_t T_q, int32_t start_pos, int32_t H, int32_t H_kv, int32_t Dh, int32_t max_T, float scale
+) {
+    __shared__ uint16_t Ks[32][132];
+    __shared__ uint16_t Vs[32][132];
+    int tid = gpu_tid_x(), wid = tid >> 5, lane = tid & 31;
+    int h = gpu_bid_y();
+    if (h >= H || Dh <= 0 || Dh > 128) return;
+    int qi_base = gpu_bid_x() * 8;
+    int qi = qi_base + wid;
+    int q_pos = start_pos + qi;
+    int gqa_rep = H / H_kv;
+    int kv_h = h / gqa_rep;
+
+    const uint16_t *K_h = K_cache + (int64_t)kv_h * max_T * Dh;
+    const uint16_t *V_h = V_cache + (int64_t)kv_h * max_T * Dh;
+
+    float qr0 = 0.0f, qr1 = 0.0f, qr2 = 0.0f, qr3 = 0.0f;
+    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+    if (qi < T_q) {
+        const float *q_row = Q + ((int64_t)qi * H + h) * Dh;
+        if (lane < Dh) qr0 = q_row[lane];
+        if (lane + 32 < Dh) qr1 = q_row[lane + 32];
+        if (Dh > 64) {
+            if (lane + 64 < Dh) qr2 = q_row[lane + 64];
+            if (lane + 96 < Dh) qr3 = q_row[lane + 96];
+        }
+    }
+    float m_i = -1e30f, l_i = 0.0f;
+    int max_j = start_pos + qi_base + 7;
+    if (max_j >= max_T) max_j = max_T - 1;
+
+    for (int j0 = 0; j0 <= max_j; j0 += 32) {
+        int total_elems = 32 * Dh;
+        for (int idx = tid; idx < total_elems; idx += 256) {
+            int r = idx / Dh, c = idx - r * Dh;
+            int gj = j0 + r;
+            if (gj <= max_j) {
+                Ks[r][c] = K_h[(int64_t)gj * Dh + c];
+                Vs[r][c] = V_h[(int64_t)gj * Dh + c];
+            }
+        }
+        gpu_syncthreads();
+        if (qi < T_q && q_pos < max_T) {
+            int lim = q_pos - j0 + 1;
+            if (lim > 32) lim = 32;
+            for (int r = 0; r < lim; r++) {
+                float dot = 0.0f;
+                if (lane < Dh) dot += qr0 * gpu_bf16_bits_to_f32(Ks[r][lane]);
+                if (lane + 32 < Dh) dot += qr1 * gpu_bf16_bits_to_f32(Ks[r][lane + 32]);
+                if (Dh > 64) {
+                    if (lane + 64 < Dh) dot += qr2 * gpu_bf16_bits_to_f32(Ks[r][lane + 64]);
+                    if (lane + 96 < Dh) dot += qr3 * gpu_bf16_bits_to_f32(Ks[r][lane + 96]);
+                }
+                dot = gpu_warp_sum(dot) * scale;
+                float m_new = gpu_fmaxf(m_i, dot);
+                float alpha = (m_i > -1e20f) ? gpu_expf(m_i - m_new) : 0.0f;
+                float p = gpu_expf(dot - m_new);
+                l_i = l_i * alpha + p;
+                if (lane < Dh) acc0 = acc0 * alpha + p * gpu_bf16_bits_to_f32(Vs[r][lane]);
+                if (lane + 32 < Dh) acc1 = acc1 * alpha + p * gpu_bf16_bits_to_f32(Vs[r][lane + 32]);
+                if (Dh > 64) {
+                    if (lane + 64 < Dh) acc2 = acc2 * alpha + p * gpu_bf16_bits_to_f32(Vs[r][lane + 64]);
+                    if (lane + 96 < Dh) acc3 = acc3 * alpha + p * gpu_bf16_bits_to_f32(Vs[r][lane + 96]);
+                }
+                m_i = m_new;
+            }
+        }
+        gpu_syncthreads();
+    }
+    if (qi < T_q && q_pos < max_T) {
+        float inv_l = 1.0f / (l_i + 1e-20f);
+        float *o_row = O + ((int64_t)qi * H + h) * Dh;
+        if (lane < Dh) o_row[lane] = acc0 * inv_l;
+        if (lane + 32 < Dh) o_row[lane + 32] = acc1 * inv_l;
+        if (Dh > 64) {
+            if (lane + 64 < Dh) o_row[lane + 64] = acc2 * inv_l;
+            if (lane + 96 < Dh) o_row[lane + 96] = acc3 * inv_l;
+        }
+    }
+}
+
+/* Indirect 8-Warp Split-KV GQA Flash-Decoding with BF16 KV-Cache (Dh <= 128).
+ * Grid=(H, 1, 1), Block=(256, 1, 1) */
+extern "C" __global__ void gpu_gqa_decode_attn_bf16kv_indirect(
+    const float * __restrict__ q_tok,
+    const uint16_t * __restrict__ K_cache,
+    const uint16_t * __restrict__ V_cache,
+    float * __restrict__ out_tok,
+    int32_t H, int32_t H_kv, int32_t max_T, const int32_t * __restrict__ d_state, int32_t Dh, float scale
+) {
+    __shared__ float sm_m[8];
+    __shared__ float sm_l[8];
+    __shared__ float sm_o[8][132];
+
+    int h = gpu_bid_x();
+    if (h >= H || Dh <= 0 || Dh > 128) return;
+    int tid = gpu_tid_x(), wid = tid >> 5, lane = tid & 31;
+    int cur_len = d_state[1] + 1;
+    if (cur_len > max_T) cur_len = max_T;
+    if (cur_len <= 0) return;
+
+    int kv_h = h / (H / H_kv);
+    const float *q_h = q_tok + (int64_t)h * Dh;
+    const uint16_t *K_h = K_cache + (int64_t)kv_h * max_T * Dh;
+    const uint16_t *V_h = V_cache + (int64_t)kv_h * max_T * Dh;
+
+    float qr0 = (lane < Dh) ? q_h[lane] : 0.0f;
+    float qr1 = (lane + 32 < Dh) ? q_h[lane + 32] : 0.0f;
+    float qr2 = (Dh > 64 && lane + 64 < Dh) ? q_h[lane + 64] : 0.0f;
+    float qr3 = (Dh > 64 && lane + 96 < Dh) ? q_h[lane + 96] : 0.0f;
+    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+    float m_w = -1e30f, l_w = 0.0f;
+
+    for (int j = wid; j < cur_len; j += 8) {
+        const uint16_t *kr = K_h + (int64_t)j * Dh;
+        const uint16_t *vr = V_h + (int64_t)j * Dh;
+        float dot = 0.0f;
+        if (lane < Dh) dot += qr0 * gpu_bf16_bits_to_f32(kr[lane]);
+        if (lane + 32 < Dh) dot += qr1 * gpu_bf16_bits_to_f32(kr[lane + 32]);
+        if (Dh > 64) {
+            if (lane + 64 < Dh) dot += qr2 * gpu_bf16_bits_to_f32(kr[lane + 64]);
+            if (lane + 96 < Dh) dot += qr3 * gpu_bf16_bits_to_f32(kr[lane + 96]);
+        }
+        dot = gpu_warp_sum(dot) * scale;
+        float m_new = gpu_fmaxf(m_w, dot);
+        float alpha = (m_w > -1e20f) ? gpu_expf(m_w - m_new) : 0.0f;
+        float p = gpu_expf(dot - m_new);
+        l_w = l_w * alpha + p;
+        if (lane < Dh) acc0 = acc0 * alpha + p * gpu_bf16_bits_to_f32(vr[lane]);
+        if (lane + 32 < Dh) acc1 = acc1 * alpha + p * gpu_bf16_bits_to_f32(vr[lane + 32]);
+        if (Dh > 64) {
+            if (lane + 64 < Dh) acc2 = acc2 * alpha + p * gpu_bf16_bits_to_f32(vr[lane + 64]);
+            if (lane + 96 < Dh) acc3 = acc3 * alpha + p * gpu_bf16_bits_to_f32(vr[lane + 96]);
+        }
+        m_w = m_new;
+    }
+
+    if (lane == 0) { sm_m[wid] = m_w; sm_l[wid] = l_w; }
+    if (lane < Dh) sm_o[wid][lane] = acc0;
+    if (lane + 32 < Dh) sm_o[wid][lane + 32] = acc1;
+    if (Dh > 64) {
+        if (lane + 64 < Dh) sm_o[wid][lane + 64] = acc2;
+        if (lane + 96 < Dh) sm_o[wid][lane + 96] = acc3;
+    }
+    gpu_syncthreads();
+
+    if (wid == 0) {
+        float m_all = -1e30f;
+        for (int w = 0; w < 8; w++) if (sm_l[w] > 0.0f) m_all = gpu_fmaxf(m_all, sm_m[w]);
+        float l_all = 0.0f, o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
+        for (int w = 0; w < 8; w++) {
+            if (sm_l[w] > 0.0f) {
+                float sc = gpu_expf(sm_m[w] - m_all);
+                l_all += sm_l[w] * sc;
+                if (lane < Dh) o0 += sm_o[w][lane] * sc;
+                if (lane + 32 < Dh) o1 += sm_o[w][lane + 32] * sc;
+                if (Dh > 64) {
+                    if (lane + 64 < Dh) o2 += sm_o[w][lane + 64] * sc;
+                    if (lane + 96 < Dh) o3 += sm_o[w][lane + 96] * sc;
+                }
+            }
+        }
+        float inv_l = 1.0f / (l_all + 1e-20f);
+        float *oh = out_tok + (int64_t)h * Dh;
+        if (lane < Dh) oh[lane] = o0 * inv_l;
+        if (lane + 32 < Dh) oh[lane + 32] = o1 * inv_l;
+        if (Dh > 64) {
+            if (lane + 64 < Dh) oh[lane + 64] = o2 * inv_l;
+            if (lane + 96 < Dh) oh[lane + 96] = o3 * inv_l;
+        }
+    }
+}
+
+/* Exact per-token cross-entropy NLL from FP32 logits (T, V) -> nll_out (T,).
+ * Avoids copying large (T, 151936) logit tensors over PCIe during perplexity evaluation.
+ * Grid=(T, 1, 1), Block=(256, 1, 1) */
+extern "C" __global__ void gpu_nll_from_logits_f32(
+    const float * __restrict__ logits, const int32_t * __restrict__ targets,
+    float * __restrict__ nll_out, int32_t T, int32_t V
+) {
+    __shared__ float sm[8];
+    int t = gpu_bid_x();
+    if (t >= T) return;
+    int tid = gpu_tid_x(), wid = tid >> 5, lane = tid & 31;
+    int32_t tgt = targets[t];
+    if (tgt < 0 || tgt >= V) {
+        if (tid == 0) nll_out[t] = 0.0f;
+        return;
+    }
+    const float *row = logits + (int64_t)t * V;
+    float mx = -1e30f;
+    for (int v = tid; v < V; v += 256) mx = gpu_fmaxf(mx, row[v]);
+    mx = gpu_warp_max(mx);
+    if (lane == 0) sm[wid] = mx;
+    gpu_syncthreads();
+    if (wid == 0) {
+        float val = (lane < 8) ? sm[lane] : -1e30f;
+        val = gpu_warp_max(val);
+        if (lane == 0) sm[0] = val;
+    }
+    gpu_syncthreads();
+    float m_all = sm[0];
+
+    float se = 0.0f;
+    for (int v = tid; v < V; v += 256) se += gpu_expf(row[v] - m_all);
+    se = gpu_warp_sum(se);
+    if (lane == 0) sm[wid] = se;
+    gpu_syncthreads();
+    if (wid == 0) {
+        float val = (lane < 8) ? sm[lane] : 0.0f;
+        val = gpu_warp_sum(val);
+        if (lane == 0) nll_out[t] = (m_all + gpu_logf(val + 1e-20f)) - row[tgt];
+    }
+}
+
+/* ============================================================================
+ * 9. Phase 1b/2a High-Throughput Kernels:
+ *    - 2-Stage Vectorized Split-KV GQA Flash-Decoding (saturates 84+ SMs!)
+ *    - Tied Quantized Embedding/LM-Head (`Q8_0` g=32 & `Grouped-INT4` lookup)
+ *    - Row-slice dequant support (passes `row_offset` via pointer arithmetic)
+ * ============================================================================ */
+
+/* Stage 1: Split-KV GQA Flash-Decoding across `num_splits` CTAs per Q head.
+ * Vectorized `uint64_t` (4x BF16) loads for Dh=128 and `uint32_t` (2x BF16) for Dh=64.
+ * Grid=(H, num_splits, 1), Block=(128, 1, 1)  (4 warps/CTA; e.g. 12*32=384 CTAs!) */
+extern "C" __global__ void gpu_gqa_decode_split_s1_indirect(
+    const float * __restrict__ q_tok,
+    const uint16_t * __restrict__ K_cache,
+    const uint16_t * __restrict__ V_cache,
+    float * __restrict__ partial_m,  /* (H, num_splits) */
+    float * __restrict__ partial_l,  /* (H, num_splits) */
+    float * __restrict__ partial_o,  /* (H, num_splits, Dh) */
+    int32_t H, int32_t H_kv, int32_t max_T, const int32_t * __restrict__ d_state,
+    int32_t Dh, int32_t num_splits, float scale
+) {
+    __shared__ float sm_m[4];
+    __shared__ float sm_l[4];
+    __shared__ float sm_o[4][132];
+
+    int h = gpu_bid_x();
+    int s = gpu_bid_y();
+    int tid = gpu_tid_x(), wid = tid >> 5, lane = tid & 31;
+    if (h >= H || s >= num_splits || Dh <= 0 || Dh > 128) return;
+
+    int cur_len = d_state[1] + 1;
+    if (cur_len > max_T) cur_len = max_T;
+    int chunk = (cur_len + num_splits - 1) / num_splits;
+    int j_start = s * chunk;
+    int j_end = j_start + chunk;
+    if (j_end > cur_len) j_end = cur_len;
+
+    int hs = h * num_splits + s;
+    if (j_start >= j_end) {
+        if (tid == 0) { partial_m[hs] = -1e30f; partial_l[hs] = 0.0f; }
+        return;
+    }
+
+    const float LOG2E = 1.4426950408889634f;
+    float scale_l2 = scale * LOG2E;
+    int kv_h = h / (H / H_kv);
+    const float *q_h = q_tok + (int64_t)h * Dh;
+    const uint16_t *K_h = K_cache + (int64_t)kv_h * max_T * Dh;
+    const uint16_t *V_h = V_cache + (int64_t)kv_h * max_T * Dh;
+
+    float m_w = -1e30f, l_w = 0.0f;
+
+    if (Dh == 128) {
+        /* Each lane owns 4 contiguous elements [lane*4 .. lane*4+3] -> 1 ld.global.u64! */
+        gpu_f4 qv = ((const gpu_f4 *)q_h)[lane];
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        for (int j = j_start + wid; j < j_end; j += 4) {
+            uint64_t kp = ((const uint64_t *)(K_h + (int64_t)j * 128))[lane];
+            uint64_t vp = ((const uint64_t *)(V_h + (int64_t)j * 128))[lane];
+            float dot = qv.x * gpu_bf16_bits_to_f32((uint16_t)(kp))
+                      + qv.y * gpu_bf16_bits_to_f32((uint16_t)(kp >> 16))
+                      + qv.z * gpu_bf16_bits_to_f32((uint16_t)(kp >> 32))
+                      + qv.w * gpu_bf16_bits_to_f32((uint16_t)(kp >> 48));
+            dot = gpu_warp_sum(dot) * scale_l2;
+            float m_new = gpu_fmaxf(m_w, dot);
+            float alpha = (m_w > -1e20f) ? gpu_exp2f_fast(m_w - m_new) : 0.0f;
+            float p = gpu_exp2f_fast(dot - m_new);
+            l_w = l_w * alpha + p;
+            a0 = a0 * alpha + p * gpu_bf16_bits_to_f32((uint16_t)(vp));
+            a1 = a1 * alpha + p * gpu_bf16_bits_to_f32((uint16_t)(vp >> 16));
+            a2 = a2 * alpha + p * gpu_bf16_bits_to_f32((uint16_t)(vp >> 32));
+            a3 = a3 * alpha + p * gpu_bf16_bits_to_f32((uint16_t)(vp >> 48));
+            m_w = m_new;
+        }
+        if (lane == 0) { sm_m[wid] = m_w; sm_l[wid] = l_w; }
+        sm_o[wid][lane * 4 + 0] = a0;
+        sm_o[wid][lane * 4 + 1] = a1;
+        sm_o[wid][lane * 4 + 2] = a2;
+        sm_o[wid][lane * 4 + 3] = a3;
+    } else if (Dh == 64) {
+        /* Each lane owns 2 contiguous elements [lane*2 .. lane*2+1] -> 1 ld.global.u32! */
+        float q0 = q_h[lane * 2], q1 = q_h[lane * 2 + 1];
+        float a0 = 0.0f, a1 = 0.0f;
+        for (int j = j_start + wid; j < j_end; j += 4) {
+            uint32_t kp = ((const uint32_t *)(K_h + (int64_t)j * 64))[lane];
+            uint32_t vp = ((const uint32_t *)(V_h + (int64_t)j * 64))[lane];
+            float dot = q0 * gpu_bf16_bits_to_f32((uint16_t)(kp))
+                      + q1 * gpu_bf16_bits_to_f32((uint16_t)(kp >> 16));
+            dot = gpu_warp_sum(dot) * scale_l2;
+            float m_new = gpu_fmaxf(m_w, dot);
+            float alpha = (m_w > -1e20f) ? gpu_exp2f_fast(m_w - m_new) : 0.0f;
+            float p = gpu_exp2f_fast(dot - m_new);
+            l_w = l_w * alpha + p;
+            a0 = a0 * alpha + p * gpu_bf16_bits_to_f32((uint16_t)(vp));
+            a1 = a1 * alpha + p * gpu_bf16_bits_to_f32((uint16_t)(vp >> 16));
+            m_w = m_new;
+        }
+        if (lane == 0) { sm_m[wid] = m_w; sm_l[wid] = l_w; }
+        sm_o[wid][lane * 2 + 0] = a0;
+        sm_o[wid][lane * 2 + 1] = a1;
+    } else {
+        float qr0 = (lane < Dh) ? q_h[lane] : 0.0f;
+        float qr1 = (lane + 32 < Dh) ? q_h[lane + 32] : 0.0f;
+        float qr2 = (Dh > 64 && lane + 64 < Dh) ? q_h[lane + 64] : 0.0f;
+        float qr3 = (Dh > 64 && lane + 96 < Dh) ? q_h[lane + 96] : 0.0f;
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        for (int j = j_start + wid; j < j_end; j += 4) {
+            const uint16_t *kr = K_h + (int64_t)j * Dh;
+            const uint16_t *vr = V_h + (int64_t)j * Dh;
+            float dot = 0.0f;
+            if (lane < Dh) dot += qr0 * gpu_bf16_bits_to_f32(kr[lane]);
+            if (lane + 32 < Dh) dot += qr1 * gpu_bf16_bits_to_f32(kr[lane + 32]);
+            if (Dh > 64) {
+                if (lane + 64 < Dh) dot += qr2 * gpu_bf16_bits_to_f32(kr[lane + 64]);
+                if (lane + 96 < Dh) dot += qr3 * gpu_bf16_bits_to_f32(kr[lane + 96]);
+            }
+            dot = gpu_warp_sum(dot) * scale_l2;
+            float m_new = gpu_fmaxf(m_w, dot);
+            float alpha = (m_w > -1e20f) ? gpu_exp2f_fast(m_w - m_new) : 0.0f;
+            float p = gpu_exp2f_fast(dot - m_new);
+            l_w = l_w * alpha + p;
+            if (lane < Dh) a0 = a0 * alpha + p * gpu_bf16_bits_to_f32(vr[lane]);
+            if (lane + 32 < Dh) a1 = a1 * alpha + p * gpu_bf16_bits_to_f32(vr[lane + 32]);
+            if (Dh > 64) {
+                if (lane + 64 < Dh) a2 = a2 * alpha + p * gpu_bf16_bits_to_f32(vr[lane + 64]);
+                if (lane + 96 < Dh) a3 = a3 * alpha + p * gpu_bf16_bits_to_f32(vr[lane + 96]);
+            }
+            m_w = m_new;
+        }
+        if (lane == 0) { sm_m[wid] = m_w; sm_l[wid] = l_w; }
+        if (lane < Dh) sm_o[wid][lane] = a0;
+        if (lane + 32 < Dh) sm_o[wid][lane + 32] = a1;
+        if (Dh > 64) {
+            if (lane + 64 < Dh) sm_o[wid][lane + 64] = a2;
+            if (lane + 96 < Dh) sm_o[wid][lane + 96] = a3;
+        }
+    }
+    gpu_syncthreads();
+
+    /* Reduce the 4 warps in this CTA into partial_m/l/o[h, s] */
+    if (tid < Dh) {
+        float m_s = -1e30f;
+        for (int w = 0; w < 4; w++) if (sm_l[w] > 0.0f) m_s = gpu_fmaxf(m_s, sm_m[w]);
+        float l_s = 0.0f, o_s = 0.0f;
+        for (int w = 0; w < 4; w++) {
+            if (sm_l[w] > 0.0f) {
+                float sc = gpu_exp2f_fast(sm_m[w] - m_s);
+                l_s += sm_l[w] * sc;
+                o_s += sm_o[w][tid] * sc;
+            }
+        }
+        partial_o[(int64_t)hs * Dh + tid] = o_s;
+        if (tid == 0) { partial_m[hs] = m_s; partial_l[hs] = l_s; }
+    }
+}
+
+/* Stage 2: Combine `num_splits` (<= 64) partials into final `out_tok[h, d]`.
+ * Grid=(H, 1, 1), Block=(128, 1, 1) */
+extern "C" __global__ void gpu_gqa_decode_split_s2_indirect(
+    const float * __restrict__ partial_m,
+    const float * __restrict__ partial_l,
+    const float * __restrict__ partial_o,
+    float * __restrict__ out_tok,
+    int32_t H, int32_t Dh, int32_t num_splits
+) {
+    __shared__ float sm_m[64];
+    __shared__ float sm_l[64];
+    int h = gpu_bid_x();
+    int d = gpu_tid_x();
+    if (h >= H) return;
+    if (d < num_splits) {
+        sm_m[d] = partial_m[h * num_splits + d];
+        sm_l[d] = partial_l[h * num_splits + d];
+    }
+    gpu_syncthreads();
+    if (d >= Dh) return;
+    float m_all = -1e30f;
+    for (int s = 0; s < num_splits; s++) {
+        if (sm_l[s] > 0.0f) m_all = gpu_fmaxf(m_all, sm_m[s]);
+    }
+    float l_all = 0.0f, o_all = 0.0f;
+    const float *po = partial_o + (int64_t)(h * num_splits) * Dh + d;
+    for (int s = 0; s < num_splits; s++) {
+        if (sm_l[s] > 0.0f) {
+            float sc = gpu_exp2f_fast(sm_m[s] - m_all);
+            l_all += sm_l[s] * sc;
+            o_all += po[(int64_t)s * Dh] * sc;
+        }
+    }
+    out_tok[(int64_t)h * Dh + d] = o_all / (l_all + 1e-20f);
+}
+
+/* Direct row lookup for tied Grouped-INT4 embedding table (FP16 scales).
+ * Grid=(ceil(D/256), T, 1), Block=(256, 1, 1) */
+extern "C" __global__ void gpu_embed_tok_grouped_int4(
+    const uint8_t * __restrict__ W_pk,
+    const uint16_t * __restrict__ scales_fp16,
+    const uint16_t * __restrict__ zeros_fp16,
+    const int32_t * __restrict__ toks,
+    float * __restrict__ out,
+    int32_t T, int32_t D, int32_t group_size, int32_t has_zero
+) {
+    int d = gpu_bid_x() * 256 + gpu_tid_x();
+    int t = gpu_bid_y();
+    if (t >= T || d >= D) return;
+    int32_t tok = toks[t];
+    uint8_t pk = W_pk[(int64_t)tok * (D >> 1) + (d >> 1)];
+    int q = (d & 1) ? (int)((pk >> 4) & 0xFU) : (int)(pk & 0xFU);
+    int g = d / group_size;
+    int ng = D / group_size;
+    float sc = gpu_fp16_bits_to_f32(scales_fp16[(int64_t)tok * ng + g]);
+    float zp = has_zero ? gpu_fp16_bits_to_f32(zeros_fp16[(int64_t)tok * ng + g]) : 8.0f;
+    out[(int64_t)t * D + d] = sc * ((float)q - zp);
+}
+
+/* Q8_0 (symmetric int8 [-127..+127], g=32/64 FP16 scales) embedding lookup.
+ * Grid=(ceil(D/256), T, 1), Block=(256, 1, 1) */
+extern "C" __global__ void gpu_embed_tok_q8_0(
+    const int8_t * __restrict__ W_q8,
+    const uint16_t * __restrict__ scales_fp16,
+    const int32_t * __restrict__ toks,
+    float * __restrict__ out,
+    int32_t T, int32_t D, int32_t group_size
+) {
+    int d = gpu_bid_x() * 256 + gpu_tid_x();
+    int t = gpu_bid_y();
+    if (t >= T || d >= D) return;
+    int32_t tok = toks[t];
+    int ng = D / group_size;
+    float sc = gpu_fp16_bits_to_f32(scales_fp16[(int64_t)tok * ng + (d / group_size)]);
+    out[(int64_t)t * D + d] = (float)W_q8[(int64_t)tok * D + d] * sc;
+}
+
+/* Q8_0 GEMV (4 warps/CTA = 4 rows/CTA, vectorized uint32_t = 4 int8/lane = 128B/warp!).
+ * Grid=(ceil(M/4), 1, 1), Block=(128, 1, 1) */
+extern "C" __global__ void gpu_q8_0_gemv_f32(
+    const int8_t * __restrict__ W_q8,
+    const uint16_t * __restrict__ scales_fp16,
+    const float * __restrict__ bias,
+    const float * __restrict__ x,
+    float * __restrict__ y,
+    int32_t M, int32_t K, int32_t group_size, int32_t accum
+) {
+    int tid = gpu_tid_x(), wid = tid >> 5, lane = tid & 31;
+    int m = gpu_bid_x() * 4 + wid;
+    if (m >= M) return;
+    int ng = K / group_size;
+    const int8_t *wrow = W_q8 + (int64_t)m * K;
+    const uint16_t *srow = scales_fp16 + (int64_t)m * ng;
+    float acc = 0.0f;
+    if ((K & 7) == 0 && group_size >= 8 && (group_size & (group_size - 1)) == 0) {
+        const uint64_t *w8 = (const uint64_t *)wrow;
+        const gpu_f4 *x4 = (const gpu_f4 *)x;
+        int k8 = K >> 3;
+        int shift = gpu_ctz_pow2(group_size >> 3);
+        for (int j = lane; j < k8; j += 32) {
+            uint32_t lo, hi;
+            gpu_split_u64(w8[j], lo, hi);
+            float sc = gpu_fp16_bits_to_f32(srow[j >> shift]);
+            gpu_f4 xa = x4[j << 1], xb = x4[(j << 1) | 1];
+            float d = gpu_i8_to_f32_fast(lo & 0xFFU)         * xa.x
+                    + gpu_i8_to_f32_fast((lo >> 8) & 0xFFU)  * xa.y
+                    + gpu_i8_to_f32_fast((lo >> 16) & 0xFFU) * xa.z
+                    + gpu_i8_to_f32_fast((lo >> 24) & 0xFFU) * xa.w
+                    + gpu_i8_to_f32_fast(hi & 0xFFU)         * xb.x
+                    + gpu_i8_to_f32_fast((hi >> 8) & 0xFFU)  * xb.y
+                    + gpu_i8_to_f32_fast((hi >> 16) & 0xFFU) * xb.z
+                    + gpu_i8_to_f32_fast((hi >> 24) & 0xFFU) * xb.w;
+            acc += sc * d;
+        }
+    } else if ((K & 3) == 0 && (group_size & 3) == 0) {
+        const uint32_t *w4 = (const uint32_t *)wrow;
+        const gpu_f4 *x4 = (const gpu_f4 *)x;
+        int k4 = K >> 2;
+        int wpg = group_size >> 2;
+        for (int j = lane; j < k4; j += 32) {
+            uint32_t pk = w4[j];
+            float sc = gpu_fp16_bits_to_f32(srow[j / wpg]);
+            gpu_f4 xv = x4[j];
+            float d = (float)(int)(int8_t)(pk & 0xFFU)         * xv.x
+                    + (float)(int)(int8_t)((pk >> 8) & 0xFFU)  * xv.y
+                    + (float)(int)(int8_t)((pk >> 16) & 0xFFU) * xv.z
+                    + (float)(int)(int8_t)((pk >> 24) & 0xFFU) * xv.w;
+            acc += sc * d;
+        }
+    } else {
+        for (int c = lane; c < K; c += 32) {
+            acc += gpu_fp16_bits_to_f32(srow[c / group_size]) * (float)wrow[c] * x[c];
+        }
+    }
+    acc = gpu_warp_sum(acc);
+    if (lane == 0) {
+        if (bias != (const float *)0) acc += bias[m];
+        y[m] = accum ? (y[m] + acc) : acc;
+    }
+}
+
+/* Dequantize Q8_0 -> BF16 scratch (M, K) for tiled Tensor Core LM-head prefill.
+ * Grid=(ceil((M*(K/2))/256), 1, 1), Block=(256, 1, 1) */
+extern "C" __global__ void gpu_q8_0_dequant_bf16(
+    const int8_t * __restrict__ W_q8,
+    const uint16_t * __restrict__ scales_fp16,
+    uint16_t * __restrict__ W_out,
+    int32_t M, int32_t K, int32_t group_size
+) {
+    int64_t idx = (int64_t)gpu_bid_x() * 256 + gpu_tid_x();
+    int64_t half_k = K >> 1;
+    if (idx >= (int64_t)M * half_k) return;
+    int32_t m = (int32_t)(idx / half_k);
+    int32_t c0 = (int32_t)(idx - (int64_t)m * half_k) << 1;
+    int32_t ng = K / group_size;
+    float s0 = gpu_fp16_bits_to_f32(scales_fp16[(int64_t)m * ng + (c0 / group_size)]);
+    float s1 = gpu_fp16_bits_to_f32(scales_fp16[(int64_t)m * ng + ((c0 + 1) / group_size)]);
+    float v0 = (float)W_q8[idx * 2] * s0;
+    float v1 = (float)W_q8[idx * 2 + 1] * s1;
+    ((uint32_t *)W_out)[idx] = gpu_f32x2_to_bf16x2(v0, v1);
+}
+
+/* Copy contiguous (T, vn) tile into row-major (T, V) at column offset v0.
+ * Grid=(ceil(vn/256), T, 1), Block=(256, 1, 1) */
+extern "C" __global__ void gpu_copy_cols_f32(
+    const float * __restrict__ src, float * __restrict__ dst,
+    int32_t T, int32_t vn, int32_t V, int32_t v0
+) {
+    int c = gpu_bid_x() * 256 + gpu_tid_x();
+    int t = gpu_bid_y();
+    if (t < T && c < vn) dst[(int64_t)t * V + (v0 + c)] = src[(int64_t)t * vn + c];
+}
+
+/* ============================================================================
+ * 10. Phase 2 Split-Lattice v2 (`u16k8` 256-col tiled dyadic `2^q K` CSR)
+ *     + Plane-Split `INT3` (`lo2` + `hi1`) + `INT2` + `Q6_0` Embedding/LM-Head
+ *
+ * Each sparse outlier slot is 16 bits: `(local_col8 << 8) | (uint8_t)k_i8`
+ * (`k_i8 in [-127..+127]`, additive splitting for `|k| > 127`), with:
+ *   - `k_q_exp[M]`      : `int8_t` per-row power-of-two exponent `2^q` (1 shift!)
+ *   - `k_row_ptr[M+1]`  : `uint32_t` CSR row offsets
+ *   - `k_tile_cnt[M,T]` : `uint8_t` (or `uint16_t` if `tile_u16=1`) entries per 256-col tile
+ *   - `k_entries[nnz]`  : `uint16_t` sorted by `(tile, local_col)`
+ * ============================================================================ */
+
+__device__ static inline float gpu_sl_v2_sparse_u16k8(
+    uint32_t p0, uint32_t p1, float q_phys,
+    const uint8_t * __restrict__ k_tile_cnt,
+    const uint16_t * __restrict__ k_entries,
+    const float * __restrict__ x,
+    uint16_t *sm_pref,
+    int m, int K, int lane, int tile_u16
+) {
+    if (p0 >= p1) return 0.0f;
+    uint32_t rnnz = p1 - p0;
+    int n_tiles = (K + 255) >> 8;
+    float k_acc = 0.0f;
+    if (n_tiles <= 128 && rnnz <= 65535U) {
+        /* Issue first warp-batch of k_entries BEFORE tile prefix-scan so DRAM latency overlaps! */
+        uint32_t idx0 = p0 + (uint32_t)lane;
+        uint16_t e0 = (idx0 < p1) ? k_entries[idx0] : (uint16_t)0;
+        const uint8_t *tc8 = tile_u16 ? (const uint8_t *)0 : (k_tile_cnt + (int64_t)m * n_tiles);
+        const uint16_t *tc16 = tile_u16 ? ((const uint16_t *)k_tile_cnt + (int64_t)m * n_tiles) : (const uint16_t *)0;
+        if (n_tiles <= 32) {
+            uint32_t v = (lane < n_tiles) ? (tile_u16 ? (uint32_t)tc16[lane] : (uint32_t)tc8[lane]) : 0U;
+            uint32_t t1 = gpu_shfl_up_u32(v, 1);   if (lane >= 1)  v += t1;
+            uint32_t t2 = gpu_shfl_up_u32(v, 2);   if (lane >= 2)  v += t2;
+            uint32_t t4 = gpu_shfl_up_u32(v, 4);   if (lane >= 4)  v += t4;
+            uint32_t t8 = gpu_shfl_up_u32(v, 8);   if (lane >= 8)  v += t8;
+            uint32_t t16 = gpu_shfl_up_u32(v, 16); if (lane >= 16) v += t16;
+            if (lane < n_tiles) sm_pref[lane] = (uint16_t)v;
+        } else {
+            uint32_t carry = 0;
+            for (int base = 0; base < n_tiles; base += 32) {
+                int ti = base + lane;
+                uint32_t v = (ti < n_tiles) ? (tile_u16 ? (uint32_t)tc16[ti] : (uint32_t)tc8[ti]) : 0U;
+                uint32_t t1 = gpu_shfl_up_u32(v, 1);   if (lane >= 1)  v += t1;
+                uint32_t t2 = gpu_shfl_up_u32(v, 2);   if (lane >= 2)  v += t2;
+                uint32_t t4 = gpu_shfl_up_u32(v, 4);   if (lane >= 4)  v += t4;
+                uint32_t t8 = gpu_shfl_up_u32(v, 8);   if (lane >= 8)  v += t8;
+                uint32_t t16 = gpu_shfl_up_u32(v, 16); if (lane >= 16) v += t16;
+                v += carry;
+                if (ti < n_tiles) sm_pref[ti] = (uint16_t)v;
+                carry = gpu_shfl_idx_u32(v, 31);
+            }
+        }
+        asm volatile("bar.warp.sync 0xffffffff;" ::: "memory");
+        if (idx0 < p1) {
+            int lo = 0, hi = n_tiles - 1;
+            uint32_t rel = (uint32_t)lane;
+            while (lo < hi) {
+                int mid = (lo + hi) >> 1;
+                if (rel < (uint32_t)sm_pref[mid]) hi = mid;
+                else lo = mid + 1;
+            }
+            k_acc += gpu_i8_to_f32_fast((uint32_t)(e0 & 0xFFU)) * x[(lo << 8) | (int)(e0 >> 8)];
+        }
+        for (uint32_t idx = idx0 + 32U; idx < p1; idx += 32U) {
+            uint16_t e = k_entries[idx];
+            uint32_t rel = idx - p0;
+            int lo = 0, hi = n_tiles - 1;
+            while (lo < hi) {
+                int mid = (lo + hi) >> 1;
+                if (rel < (uint32_t)sm_pref[mid]) hi = mid;
+                else lo = mid + 1;
+            }
+            k_acc += gpu_i8_to_f32_fast((uint32_t)(e & 0xFFU)) * x[(lo << 8) | (int)(e >> 8)];
+        }
+    } else {
+        uint32_t cur = p0;
+        const uint8_t *tc8 = tile_u16 ? (const uint8_t *)0 : (k_tile_cnt + (int64_t)m * n_tiles);
+        const uint16_t *tc16 = tile_u16 ? ((const uint16_t *)k_tile_cnt + (int64_t)m * n_tiles) : (const uint16_t *)0;
+        for (int t = 0; t < n_tiles; t++) {
+            uint32_t cnt = tile_u16 ? (uint32_t)tc16[t] : (uint32_t)tc8[t];
+            for (uint32_t j = (uint32_t)lane; j < cnt; j += 32U) {
+                uint16_t e = k_entries[cur + j];
+                k_acc += gpu_i8_to_f32_fast((uint32_t)(e & 0xFFU)) * x[(t << 8) | (int)(e >> 8)];
+            }
+            cur += cnt;
+        }
+    }
+    return k_acc * q_phys;
+}
+
+/* Fused Split-Lattice v2 INT4 (symmetric [-8..+7], FP16 scales) + u16k8 CSR GEMV.
+ * Grid=(ceil(M/4), 1, 1), Block=(128, 1, 1) */
+extern "C" __global__ void gpu_sl_v2_int4_gemv_f32(
+    const uint8_t * __restrict__ W_pk,
+    const uint16_t * __restrict__ scales_fp16,
+    const uint32_t * __restrict__ k_row_ptr,
+    const uint8_t * __restrict__ k_tile_cnt,
+    const uint16_t * __restrict__ k_entries,
+    const int8_t * __restrict__ k_q_exp,
+    const uint32_t * __restrict__ hot_tiles,
+    const float * __restrict__ bias,
+    const float * __restrict__ x,
+    float * __restrict__ y,
+    int32_t M, int32_t K, int32_t group_size, int32_t flag, int32_t n_hot_tiles, int32_t accum
+) {
+    __shared__ uint16_t sm_pref[4][128];
+    int tid = gpu_tid_x(), wid = tid >> 5, lane = tid & 31;
+    int32_t n_hot_blocks = (accum && n_hot_tiles > 0) ? ((n_hot_tiles + 3) >> 2) : 0;
+    if (gpu_bid_x() < n_hot_blocks) {
+        int hi = gpu_bid_x() * 4 + wid;
+        if (hi >= n_hot_tiles) return;
+        const uint32_t *ht = hot_tiles + (int64_t)hi * 4;
+        uint32_t hm = ht[0], cbase = ht[1] << 8, ps = ht[2], cnt = ht[3];
+        float hacc = 0.0f;
+        for (uint32_t j = (uint32_t)lane; j < cnt; j += 32U) {
+            uint16_t e = k_entries[ps + j];
+            hacc += gpu_i8_to_f32_fast((uint32_t)(e & 0xFFU)) * x[cbase | (uint32_t)(e >> 8)];
+        }
+        hacc = gpu_warp_sum(hacc);
+        if (lane == 0) gpu_atomic_add_f32(&y[hm], hacc * gpu_pow2_i8(k_q_exp[hm]));
+        return;
+    }
+    int m = (gpu_bid_x() - n_hot_blocks) * 4 + wid;
+    if (m >= M) return;
+    int has_k = (flag >> 8) & 1;
+    int tile_u16 = (flag >> 4) & 1;
+    uint32_t hot_thresh = (uint32_t)((flag >> 16) & 0xFFFF);
+    /* Prefetch sparse CSR header before dense loop to hide GDDR7 pointer-chase latency */
+    uint32_t kp0 = has_k ? k_row_ptr[m] : 0U;
+    uint32_t kp1 = has_k ? k_row_ptr[m + 1] : 0U;
+    float k_qp = has_k ? gpu_pow2_i8(k_q_exp[m]) : 0.0f;
+    int ng = K / group_size;
+    const uint8_t *wrow = W_pk + (int64_t)m * (K >> 1);
+    const uint16_t *srow = scales_fp16 + (int64_t)m * ng;
+
+    float acc = 0.0f;
+    if ((K & 15) == 0 && group_size >= 16 && (group_size & (group_size - 1)) == 0) {
+        const uint64_t *wp64 = (const uint64_t *)wrow;
+        const gpu_f4 *x4 = (const gpu_f4 *)x;
+        int n_words = K >> 4;
+        int shift = gpu_ctz_pow2(group_size >> 4);
+        for (int w = lane; w < n_words; w += 32) {
+            uint32_t lo, hi;
+            gpu_split_u64(wp64[w], lo, hi);
+            float sc = gpu_fp16_bits_to_f32(srow[w >> shift]);
+            int xb_i = w << 2;
+            float d = gpu_dot_u4x8_m8(lo, x4[xb_i], x4[xb_i + 1])
+                    + gpu_dot_u4x8_m8(hi, x4[xb_i + 2], x4[xb_i + 3]);
+            acc += sc * d;
+        }
+    } else {
+        int half_k = K >> 1;
+        for (int b = lane; b < half_k; b += 32) {
+            uint8_t pk = wrow[b];
+            int c0 = b << 1, c1 = c0 + 1;
+            acc += gpu_fp16_bits_to_f32(srow[c0 / group_size]) * ((float)(pk & 0xFU) - 8.0f) * x[c0]
+                 + gpu_fp16_bits_to_f32(srow[c1 / group_size]) * ((float)((pk >> 4) & 0xFU) - 8.0f) * x[c1];
+        }
+    }
+    int is_hot = 0;
+    if (has_k) {
+        uint32_t rnnz = kp1 - kp0;
+        if (hot_thresh != 0U && rnnz > hot_thresh) {
+            is_hot = 1;
+        } else {
+            acc += gpu_sl_v2_sparse_u16k8(kp0, kp1, k_qp, k_tile_cnt, k_entries, x, sm_pref[wid], m, K, lane, tile_u16);
+        }
+    }
+    acc = gpu_warp_sum(acc);
+    if (lane == 0) {
+        if (bias != (const float *)0) acc += bias[m];
+        if (accum) {
+            if (n_hot_blocks > 0 && is_hot) gpu_atomic_add_f32(&y[m], acc);
+            else y[m] += acc;
+        } else {
+            y[m] = acc;
+        }
+    }
+}
+
+/* Fused Split-Lattice v2 INT4 Gate + Up + SwiGLU GEMV (reads x once).
+ * Grid=(ceil(M/4), 1, 1), Block=(128, 1, 1) */
+extern "C" __global__ void gpu_sl_v2_int4_swiglu_gemv_f32(
+    const uint8_t * __restrict__ Wg_pk, const uint16_t * __restrict__ sg,
+    const uint32_t * __restrict__ rg_ptr, const uint8_t * __restrict__ rg_tc,
+    const uint16_t * __restrict__ rg_ent, const int8_t * __restrict__ rg_qe,
+    const uint8_t * __restrict__ Wu_pk, const uint16_t * __restrict__ su,
+    const uint32_t * __restrict__ ru_ptr, const uint8_t * __restrict__ ru_tc,
+    const uint16_t * __restrict__ ru_ent, const int8_t * __restrict__ ru_qe,
+    const float * __restrict__ x, float * __restrict__ out, float * __restrict__ hot_gu,
+    int32_t M, int32_t K, int32_t group_size, int32_t flag_g, int32_t flag_u
+) {
+    __shared__ uint16_t sm_pref[4][128];
+    int tid = gpu_tid_x(), wid = tid >> 5, lane = tid & 31;
+    int m = gpu_bid_x() * 4 + wid;
+    if (m >= M) return;
+    int ng = K / group_size;
+    const uint8_t *wgr = Wg_pk + (int64_t)m * (K >> 1);
+    const uint8_t *wur = Wu_pk + (int64_t)m * (K >> 1);
+    const uint16_t *sgr = sg + (int64_t)m * ng;
+    const uint16_t *sur = su + (int64_t)m * ng;
+    float ag = 0.0f, au = 0.0f;
+    int hg_en = (flag_g >> 8) & 1, hu_en = (flag_u >> 8) & 1;
+    uint32_t gp0 = hg_en ? rg_ptr[m] : 0U, gp1 = hg_en ? rg_ptr[m + 1] : 0U;
+    uint32_t up0 = hu_en ? ru_ptr[m] : 0U, up1 = hu_en ? ru_ptr[m + 1] : 0U;
+    float g_qp = hg_en ? gpu_pow2_i8(rg_qe[m]) : 0.0f;
+    float u_qp = hu_en ? gpu_pow2_i8(ru_qe[m]) : 0.0f;
+    if ((K & 15) == 0 && group_size >= 16 && (group_size & (group_size - 1)) == 0) {
+        const uint64_t *gp64 = (const uint64_t *)wgr;
+        const uint64_t *up64 = (const uint64_t *)wur;
+        const gpu_f4 *x4 = (const gpu_f4 *)x;
+        int n_words = K >> 4;
+        int shift = gpu_ctz_pow2(group_size >> 4);
+        for (int w = lane; w < n_words; w += 32) {
+            uint32_t gl, gh, ul, uh;
+            gpu_split_u64(gp64[w], gl, gh);
+            gpu_split_u64(up64[w], ul, uh);
+            int g = w >> shift;
+            float scg = gpu_fp16_bits_to_f32(sgr[g]);
+            float scu = gpu_fp16_bits_to_f32(sur[g]);
+            int xb_i = w << 2;
+            gpu_f4 a0 = x4[xb_i], a1 = x4[xb_i + 1];
+            float dg = gpu_dot_u4x8_m8(gl, a0, a1), du = gpu_dot_u4x8_m8(ul, a0, a1);
+            a0 = x4[xb_i + 2]; a1 = x4[xb_i + 3];
+            ag += scg * (dg + gpu_dot_u4x8_m8(gh, a0, a1));
+            au += scu * (du + gpu_dot_u4x8_m8(uh, a0, a1));
+        }
+    } else {
+        int half_k = K >> 1;
+        for (int b = lane; b < half_k; b += 32) {
+            uint8_t pg = wgr[b], pu = wur[b];
+            int c0 = b << 1, c1 = c0 + 1;
+            int g0 = c0 / group_size, g1 = c1 / group_size;
+            ag += gpu_fp16_bits_to_f32(sgr[g0]) * ((float)(pg & 0xFU) - 8.0f) * x[c0]
+                + gpu_fp16_bits_to_f32(sgr[g1]) * ((float)((pg >> 4) & 0xFU) - 8.0f) * x[c1];
+            au += gpu_fp16_bits_to_f32(sur[g0]) * ((float)(pu & 0xFU) - 8.0f) * x[c0]
+                + gpu_fp16_bits_to_f32(sur[g1]) * ((float)((pu >> 4) & 0xFU) - 8.0f) * x[c1];
+        }
+    }
+    int hg_hot = 0, hu_hot = 0;
+    if (hg_en) {
+        uint32_t htg = (uint32_t)((flag_g >> 16) & 0xFFFF);
+        if (htg != 0U && (gp1 - gp0) > htg) hg_hot = 1;
+        else ag += gpu_sl_v2_sparse_u16k8(gp0, gp1, g_qp, rg_tc, rg_ent, x, sm_pref[wid], m, K, lane, (flag_g >> 4) & 1);
+    }
+    if (hu_en) {
+        uint32_t htu = (uint32_t)((flag_u >> 16) & 0xFFFF);
+        if (htu != 0U && (up1 - up0) > htu) hu_hot = 1;
+        else au += gpu_sl_v2_sparse_u16k8(up0, up1, u_qp, ru_tc, ru_ent, x, sm_pref[wid], m, K, lane, (flag_u >> 4) & 1);
+    }
+    ag = gpu_warp_sum(ag);
+    au = gpu_warp_sum(au);
+    if (lane == 0) {
+        if (hg_hot || hu_hot) {
+            hot_gu[m] = ag;
+            hot_gu[M + m] = au;
+        } else {
+            out[m] = (ag / (1.0f + gpu_expf(-ag))) * au;
+        }
+    }
+}
+
+__device__ static inline float gpu_dot_u3x8_m4(uint32_t lo16, uint32_t hi8, gpu_f4 xa, gpu_f4 xb) {
+    return gpu_u_to_f32_bias((lo16 & 3U) | ((hi8 & 1U) << 2), 8388612.0f)                 * xa.x
+         + gpu_u_to_f32_bias(((lo16 >> 2) & 3U) | ((hi8 & 2U) << 1), 8388612.0f)          * xa.y
+         + gpu_u_to_f32_bias(((lo16 >> 4) & 3U) | (hi8 & 4U), 8388612.0f)                 * xa.z
+         + gpu_u_to_f32_bias(((lo16 >> 6) & 3U) | ((hi8 & 8U) >> 1), 8388612.0f)          * xa.w
+         + gpu_u_to_f32_bias(((lo16 >> 8) & 3U) | ((hi8 & 16U) >> 2), 8388612.0f)         * xb.x
+         + gpu_u_to_f32_bias(((lo16 >> 10) & 3U) | ((hi8 & 32U) >> 3), 8388612.0f)        * xb.y
+         + gpu_u_to_f32_bias(((lo16 >> 12) & 3U) | ((hi8 & 64U) >> 4), 8388612.0f)        * xb.z
+         + gpu_u_to_f32_bias(((lo16 >> 14) & 3U) | ((hi8 & 128U) >> 5), 8388612.0f)       * xb.w;
+}
+
+/* Fused Split-Lattice v2 Plane-Split INT3 (`w_lo2` K/4 bytes + `w_hi1` K/8 bytes = 3.000 bpw,
+ * symmetric [-4..+3], FP16 scales) + u16k8 CSR GEMV. Grid=(ceil(M/4), 1, 1), Block=(128, 1, 1) */
+extern "C" __global__ void gpu_sl_v2_int3_gemv_f32(
+    const uint8_t * __restrict__ W_lo2,
+    const uint8_t * __restrict__ W_hi1,
+    const uint16_t * __restrict__ scales_fp16,
+    const uint32_t * __restrict__ k_row_ptr,
+    const uint8_t * __restrict__ k_tile_cnt,
+    const uint16_t * __restrict__ k_entries,
+    const int8_t * __restrict__ k_q_exp,
+    const uint32_t * __restrict__ hot_tiles,
+    const float * __restrict__ bias,
+    const float * __restrict__ x,
+    float * __restrict__ y,
+    int32_t M, int32_t K, int32_t group_size, int32_t flag, int32_t n_hot_tiles, int32_t accum
+) {
+    __shared__ uint16_t sm_pref[4][128];
+    int tid = gpu_tid_x(), wid = tid >> 5, lane = tid & 31;
+    int32_t n_hot_blocks = (accum && n_hot_tiles > 0) ? ((n_hot_tiles + 3) >> 2) : 0;
+    if (gpu_bid_x() < n_hot_blocks) {
+        int hi = gpu_bid_x() * 4 + wid;
+        if (hi >= n_hot_tiles) return;
+        const uint32_t *ht = hot_tiles + (int64_t)hi * 4;
+        uint32_t hm = ht[0], cbase = ht[1] << 8, ps = ht[2], cnt = ht[3];
+        float hacc = 0.0f;
+        for (uint32_t j = (uint32_t)lane; j < cnt; j += 32U) {
+            uint16_t e = k_entries[ps + j];
+            hacc += gpu_i8_to_f32_fast((uint32_t)(e & 0xFFU)) * x[cbase | (uint32_t)(e >> 8)];
+        }
+        hacc = gpu_warp_sum(hacc);
+        if (lane == 0) gpu_atomic_add_f32(&y[hm], hacc * gpu_pow2_i8(k_q_exp[hm]));
+        return;
+    }
+    int m = (gpu_bid_x() - n_hot_blocks) * 4 + wid;
+    if (m >= M) return;
+    int has_k = (flag >> 8) & 1;
+    int tile_u16 = (flag >> 4) & 1;
+    uint32_t hot_thresh = (uint32_t)((flag >> 16) & 0xFFFF);
+    /* Prefetch sparse CSR header before dense loop to hide GDDR7 pointer-chase latency */
+    uint32_t kp0 = has_k ? k_row_ptr[m] : 0U;
+    uint32_t kp1 = has_k ? k_row_ptr[m + 1] : 0U;
+    float k_qp = has_k ? gpu_pow2_i8(k_q_exp[m]) : 0.0f;
+    int ng = K / group_size;
+    const uint8_t *lor = W_lo2 + (int64_t)m * (K >> 2);
+    const uint8_t *hir = W_hi1 + (int64_t)m * (K >> 3);
+    const uint16_t *srow = scales_fp16 + (int64_t)m * ng;
+
+    float acc = 0.0f;
+    if ((K & 15) == 0 && group_size >= 16 && (group_size & (group_size - 1)) == 0) {
+        const uint32_t *lo32 = (const uint32_t *)lor;
+        const uint16_t *hi16 = (const uint16_t *)hir;
+        const gpu_f4 *x4 = (const gpu_f4 *)x;
+        int n_words = K >> 4;
+        int shift = gpu_ctz_pow2(group_size >> 4);
+        for (int w = lane; w < n_words; w += 32) {
+            uint32_t lo = lo32[w];
+            uint32_t hi = (uint32_t)hi16[w];
+            float sc = gpu_fp16_bits_to_f32(srow[w >> shift]);
+            int xb_i = w << 2;
+            acc += sc * (gpu_dot_u3x8_m4(lo & 0xFFFFU, hi & 0xFFU, x4[xb_i], x4[xb_i + 1])
+                       + gpu_dot_u3x8_m4(lo >> 16, hi >> 8, x4[xb_i + 2], x4[xb_i + 3]));
+        }
+    } else {
+        for (int c = lane; c < K; c += 32) {
+            uint32_t u = ((uint32_t)(lor[c >> 2] >> ((c & 3) * 2)) & 3U)
+                       | (((uint32_t)(hir[c >> 3] >> (c & 7)) & 1U) << 2);
+            acc += gpu_fp16_bits_to_f32(srow[c / group_size]) * ((float)u - 4.0f) * x[c];
+        }
+    }
+    int is_hot = 0;
+    if (has_k) {
+        uint32_t rnnz = kp1 - kp0;
+        if (hot_thresh != 0U && rnnz > hot_thresh) {
+            is_hot = 1;
+        } else {
+            acc += gpu_sl_v2_sparse_u16k8(kp0, kp1, k_qp, k_tile_cnt, k_entries, x, sm_pref[wid], m, K, lane, tile_u16);
+        }
+    }
+    acc = gpu_warp_sum(acc);
+    if (lane == 0) {
+        if (bias != (const float *)0) acc += bias[m];
+        if (accum) {
+            if (n_hot_blocks > 0 && is_hot) gpu_atomic_add_f32(&y[m], acc);
+            else y[m] += acc;
+        } else {
+            y[m] = acc;
+        }
+    }
+}
+
+/* Fused Split-Lattice v2 INT3 Gate + Up + SwiGLU GEMV. Grid=(ceil(M/4), 1, 1), Block=(128, 1, 1) */
+extern "C" __global__ void gpu_sl_v2_int3_swiglu_gemv_f32(
+    const uint8_t * __restrict__ Wg_lo, const uint8_t * __restrict__ Wg_hi, const uint16_t * __restrict__ sg,
+    const uint32_t * __restrict__ rg_ptr, const uint8_t * __restrict__ rg_tc,
+    const uint16_t * __restrict__ rg_ent, const int8_t * __restrict__ rg_qe,
+    const uint8_t * __restrict__ Wu_lo, const uint8_t * __restrict__ Wu_hi, const uint16_t * __restrict__ su,
+    const uint32_t * __restrict__ ru_ptr, const uint8_t * __restrict__ ru_tc,
+    const uint16_t * __restrict__ ru_ent, const int8_t * __restrict__ ru_qe,
+    const float * __restrict__ x, float * __restrict__ out, float * __restrict__ hot_gu,
+    int32_t M, int32_t K, int32_t group_size, int32_t flag_g, int32_t flag_u
+) {
+    __shared__ uint16_t sm_pref[4][128];
+    int tid = gpu_tid_x(), wid = tid >> 5, lane = tid & 31;
+    int m = gpu_bid_x() * 4 + wid;
+    if (m >= M) return;
+    int ng = K / group_size;
+    const uint8_t *glr = Wg_lo + (int64_t)m * (K >> 2), *ghr = Wg_hi + (int64_t)m * (K >> 3);
+    const uint8_t *ulr = Wu_lo + (int64_t)m * (K >> 2), *uhr = Wu_hi + (int64_t)m * (K >> 3);
+    const uint16_t *sgr = sg + (int64_t)m * ng, *sur = su + (int64_t)m * ng;
+    float ag = 0.0f, au = 0.0f;
+    int hg_en = (flag_g >> 8) & 1, hu_en = (flag_u >> 8) & 1;
+    uint32_t gp0 = hg_en ? rg_ptr[m] : 0U, gp1 = hg_en ? rg_ptr[m + 1] : 0U;
+    uint32_t up0 = hu_en ? ru_ptr[m] : 0U, up1 = hu_en ? ru_ptr[m + 1] : 0U;
+    float g_qp = hg_en ? gpu_pow2_i8(rg_qe[m]) : 0.0f;
+    float u_qp = hu_en ? gpu_pow2_i8(ru_qe[m]) : 0.0f;
+    if ((K & 15) == 0 && group_size >= 16 && (group_size & (group_size - 1)) == 0) {
+        const uint32_t *glo32 = (const uint32_t *)glr, *ulo32 = (const uint32_t *)ulr;
+        const uint16_t *ghi16 = (const uint16_t *)ghr, *uhi16 = (const uint16_t *)uhr;
+        const gpu_f4 *x4 = (const gpu_f4 *)x;
+        int n_words = K >> 4;
+        int shift = gpu_ctz_pow2(group_size >> 4);
+        for (int w = lane; w < n_words; w += 32) {
+            int g = w >> shift;
+            float scg = gpu_fp16_bits_to_f32(sgr[g]);
+            float scu = gpu_fp16_bits_to_f32(sur[g]);
+            uint32_t glo = glo32[w], ghi = (uint32_t)ghi16[w];
+            uint32_t ulo = ulo32[w], uhi = (uint32_t)uhi16[w];
+            int xb_i = w << 2;
+            gpu_f4 a0 = x4[xb_i], a1 = x4[xb_i + 1];
+            float dg = gpu_dot_u3x8_m4(glo & 0xFFFFU, ghi & 0xFFU, a0, a1);
+            float du = gpu_dot_u3x8_m4(ulo & 0xFFFFU, uhi & 0xFFU, a0, a1);
+            a0 = x4[xb_i + 2]; a1 = x4[xb_i + 3];
+            ag += scg * (dg + gpu_dot_u3x8_m4(glo >> 16, ghi >> 8, a0, a1));
+            au += scu * (du + gpu_dot_u3x8_m4(ulo >> 16, uhi >> 8, a0, a1));
+        }
+    } else {
+        for (int c = lane; c < K; c += 32) {
+            uint32_t ug = ((uint32_t)(glr[c >> 2] >> ((c & 3) * 2)) & 3U) | (((uint32_t)(ghr[c >> 3] >> (c & 7)) & 1U) << 2);
+            uint32_t uu = ((uint32_t)(ulr[c >> 2] >> ((c & 3) * 2)) & 3U) | (((uint32_t)(uhr[c >> 3] >> (c & 7)) & 1U) << 2);
+            int g = c / group_size;
+            ag += gpu_fp16_bits_to_f32(sgr[g]) * ((float)ug - 4.0f) * x[c];
+            au += gpu_fp16_bits_to_f32(sur[g]) * ((float)uu - 4.0f) * x[c];
+        }
+    }
+    int hg_hot = 0, hu_hot = 0;
+    if (hg_en) {
+        uint32_t htg = (uint32_t)((flag_g >> 16) & 0xFFFF);
+        if (htg != 0U && (gp1 - gp0) > htg) hg_hot = 1;
+        else ag += gpu_sl_v2_sparse_u16k8(gp0, gp1, g_qp, rg_tc, rg_ent, x, sm_pref[wid], m, K, lane, (flag_g >> 4) & 1);
+    }
+    if (hu_en) {
+        uint32_t htu = (uint32_t)((flag_u >> 16) & 0xFFFF);
+        if (htu != 0U && (up1 - up0) > htu) hu_hot = 1;
+        else au += gpu_sl_v2_sparse_u16k8(up0, up1, u_qp, ru_tc, ru_ent, x, sm_pref[wid], m, K, lane, (flag_u >> 4) & 1);
+    }
+    ag = gpu_warp_sum(ag);
+    au = gpu_warp_sum(au);
+    if (lane == 0) {
+        if (hg_hot || hu_hot) {
+            hot_gu[m] = ag;
+            hot_gu[M + m] = au;
+        } else {
+            out[m] = (ag / (1.0f + gpu_expf(-ag))) * au;
+        }
+    }
+}
+
+__device__ static inline float gpu_dot_u2x8(uint32_t pk16, float bias, gpu_f4 xa, gpu_f4 xb) {
+    return gpu_u_to_f32_bias(pk16 & 3U, bias)         * xa.x
+         + gpu_u_to_f32_bias((pk16 >> 2) & 3U, bias)  * xa.y
+         + gpu_u_to_f32_bias((pk16 >> 4) & 3U, bias)  * xa.z
+         + gpu_u_to_f32_bias((pk16 >> 6) & 3U, bias)  * xa.w
+         + gpu_u_to_f32_bias((pk16 >> 8) & 3U, bias)  * xb.x
+         + gpu_u_to_f32_bias((pk16 >> 10) & 3U, bias) * xb.y
+         + gpu_u_to_f32_bias((pk16 >> 12) & 3U, bias) * xb.z
+         + gpu_u_to_f32_bias((pk16 >> 14) & 3U, bias) * xb.w;
+}
+
+/* Fused Split-Lattice v2 INT2 (sym [-2..+1] or asym [0..3], FP16 scales/zeros) + u16k8 CSR GEMV.
+ * Grid=(ceil(M/4), 1, 1), Block=(128, 1, 1) */
+extern "C" __global__ void gpu_sl_v2_int2_gemv_f32(
+    const uint8_t * __restrict__ W_pk,
+    const uint16_t * __restrict__ scales_fp16,
+    const uint16_t * __restrict__ zeros_fp16,
+    const uint32_t * __restrict__ k_row_ptr,
+    const uint8_t * __restrict__ k_tile_cnt,
+    const uint16_t * __restrict__ k_entries,
+    const int8_t * __restrict__ k_q_exp,
+    const uint32_t * __restrict__ hot_tiles,
+    const float * __restrict__ bias,
+    const float * __restrict__ x,
+    float * __restrict__ y,
+    int32_t M, int32_t K, int32_t group_size, int32_t flag, int32_t n_hot_tiles, int32_t accum
+) {
+    __shared__ uint16_t sm_pref[4][128];
+    int tid = gpu_tid_x(), wid = tid >> 5, lane = tid & 31;
+    int32_t n_hot_blocks = (accum && n_hot_tiles > 0) ? ((n_hot_tiles + 3) >> 2) : 0;
+    if (gpu_bid_x() < n_hot_blocks) {
+        int hi = gpu_bid_x() * 4 + wid;
+        if (hi >= n_hot_tiles) return;
+        const uint32_t *ht = hot_tiles + (int64_t)hi * 4;
+        uint32_t hm = ht[0], cbase = ht[1] << 8, ps = ht[2], cnt = ht[3];
+        float hacc = 0.0f;
+        for (uint32_t j = (uint32_t)lane; j < cnt; j += 32U) {
+            uint16_t e = k_entries[ps + j];
+            hacc += gpu_i8_to_f32_fast((uint32_t)(e & 0xFFU)) * x[cbase | (uint32_t)(e >> 8)];
+        }
+        hacc = gpu_warp_sum(hacc);
+        if (lane == 0) gpu_atomic_add_f32(&y[hm], hacc * gpu_pow2_i8(k_q_exp[hm]));
+        return;
+    }
+    int m = (gpu_bid_x() - n_hot_blocks) * 4 + wid;
+    if (m >= M) return;
+    int has_k = (flag >> 8) & 1;
+    int tile_u16 = (flag >> 4) & 1;
+    uint32_t hot_thresh = (uint32_t)((flag >> 16) & 0xFFFF);
+    /* Prefetch sparse CSR header before dense loop to hide GDDR7 pointer-chase latency */
+    uint32_t kp0 = has_k ? k_row_ptr[m] : 0U;
+    uint32_t kp1 = has_k ? k_row_ptr[m + 1] : 0U;
+    float k_qp = has_k ? gpu_pow2_i8(k_q_exp[m]) : 0.0f;
+    int has_zero = (flag >> 12) & 1;
+    int ng = K / group_size;
+    const uint8_t *wrow = W_pk + (int64_t)m * (K >> 2);
+    const uint16_t *srow = scales_fp16 + (int64_t)m * ng;
+    const uint16_t *zrow = has_zero ? (zeros_fp16 + (int64_t)m * ng) : (const uint16_t *)0;
+
+    float acc = 0.0f;
+    if ((K & 15) == 0 && group_size >= 16 && (group_size & (group_size - 1)) == 0) {
+        const uint32_t *wp32 = (const uint32_t *)wrow;
+        const gpu_f4 *x4 = (const gpu_f4 *)x;
+        int n_words = K >> 4;
+        int shift = gpu_ctz_pow2(group_size >> 4);
+        for (int w = lane; w < n_words; w += 32) {
+            uint32_t pk = wp32[w];
+            int g = w >> shift;
+            float sc = gpu_fp16_bits_to_f32(srow[g]);
+            int xb_i = w << 2;
+            gpu_f4 a0 = x4[xb_i], a1 = x4[xb_i + 1], a2 = x4[xb_i + 2], a3 = x4[xb_i + 3];
+            if (!has_zero) {
+                acc += sc * (gpu_dot_u2x8(pk & 0xFFFFU, 8388610.0f, a0, a1) + gpu_dot_u2x8(pk >> 16, 8388610.0f, a2, a3));
+            } else {
+                float zp = gpu_fp16_bits_to_f32(zrow[g]);
+                float d = gpu_dot_u2x8(pk & 0xFFFFU, 8388608.0f, a0, a1) + gpu_dot_u2x8(pk >> 16, 8388608.0f, a2, a3);
+                acc += sc * (d - zp * (gpu_sum_f4x2(a0, a1) + gpu_sum_f4x2(a2, a3)));
+            }
+        }
+    } else {
+        for (int c = lane; c < K; c += 32) {
+            uint32_t u = (uint32_t)(wrow[c >> 2] >> ((c & 3) * 2)) & 3U;
+            int g = c / group_size;
+            float zp = has_zero ? gpu_fp16_bits_to_f32(zrow[g]) : 2.0f;
+            acc += gpu_fp16_bits_to_f32(srow[g]) * ((float)u - zp) * x[c];
+        }
+    }
+    int is_hot = 0;
+    if (has_k) {
+        uint32_t rnnz = kp1 - kp0;
+        if (hot_thresh != 0U && rnnz > hot_thresh) {
+            is_hot = 1;
+        } else {
+            acc += gpu_sl_v2_sparse_u16k8(kp0, kp1, k_qp, k_tile_cnt, k_entries, x, sm_pref[wid], m, K, lane, tile_u16);
+        }
+    }
+    acc = gpu_warp_sum(acc);
+    if (lane == 0) {
+        if (bias != (const float *)0) acc += bias[m];
+        if (accum) {
+            if (n_hot_blocks > 0 && is_hot) gpu_atomic_add_f32(&y[m], acc);
+            else y[m] += acc;
+        } else {
+            y[m] = acc;
+        }
+    }
+}
+
+/* Fused Split-Lattice v2 INT2 Gate + Up + SwiGLU GEMV. Grid=(ceil(M/4), 1, 1), Block=(128, 1, 1) */
+extern "C" __global__ void gpu_sl_v2_int2_swiglu_gemv_f32(
+    const uint8_t * __restrict__ Wg_pk, const uint16_t * __restrict__ sg, const uint16_t * __restrict__ zg,
+    const uint32_t * __restrict__ rg_ptr, const uint8_t * __restrict__ rg_tc,
+    const uint16_t * __restrict__ rg_ent, const int8_t * __restrict__ rg_qe,
+    const uint8_t * __restrict__ Wu_pk, const uint16_t * __restrict__ su, const uint16_t * __restrict__ zu,
+    const uint32_t * __restrict__ ru_ptr, const uint8_t * __restrict__ ru_tc,
+    const uint16_t * __restrict__ ru_ent, const int8_t * __restrict__ ru_qe,
+    const float * __restrict__ x, float * __restrict__ out, float * __restrict__ hot_gu,
+    int32_t M, int32_t K, int32_t group_size, int32_t flag_g, int32_t flag_u
+) {
+    __shared__ uint16_t sm_pref[4][128];
+    int tid = gpu_tid_x(), wid = tid >> 5, lane = tid & 31;
+    int m = gpu_bid_x() * 4 + wid;
+    if (m >= M) return;
+    int hz = (flag_g >> 12) & 1;
+    int ng = K / group_size;
+    const uint8_t *wgr = Wg_pk + (int64_t)m * (K >> 2), *wur = Wu_pk + (int64_t)m * (K >> 2);
+    const uint16_t *sgr = sg + (int64_t)m * ng, *sur = su + (int64_t)m * ng;
+    const uint16_t *zgr = hz ? (zg + (int64_t)m * ng) : (const uint16_t *)0;
+    const uint16_t *zur = hz ? (zu + (int64_t)m * ng) : (const uint16_t *)0;
+    float ag = 0.0f, au = 0.0f;
+    int hg_en = (flag_g >> 8) & 1, hu_en = (flag_u >> 8) & 1;
+    uint32_t gp0 = hg_en ? rg_ptr[m] : 0U, gp1 = hg_en ? rg_ptr[m + 1] : 0U;
+    uint32_t up0 = hu_en ? ru_ptr[m] : 0U, up1 = hu_en ? ru_ptr[m + 1] : 0U;
+    float g_qp = hg_en ? gpu_pow2_i8(rg_qe[m]) : 0.0f;
+    float u_qp = hu_en ? gpu_pow2_i8(ru_qe[m]) : 0.0f;
+    if ((K & 15) == 0 && group_size >= 16 && (group_size & (group_size - 1)) == 0) {
+        const uint32_t *gp32 = (const uint32_t *)wgr, *up32 = (const uint32_t *)wur;
+        const gpu_f4 *x4 = (const gpu_f4 *)x;
+        int n_words = K >> 4;
+        int shift = gpu_ctz_pow2(group_size >> 4);
+        for (int w = lane; w < n_words; w += 32) {
+            uint32_t pg = gp32[w], pu = up32[w];
+            int g = w >> shift;
+            float scg = gpu_fp16_bits_to_f32(sgr[g]), scu = gpu_fp16_bits_to_f32(sur[g]);
+            float zpg = hz ? gpu_fp16_bits_to_f32(zgr[g]) : 2.0f;
+            float zpu = hz ? gpu_fp16_bits_to_f32(zur[g]) : 2.0f;
+            int xb_i = w << 2;
+            gpu_f4 a0 = x4[xb_i], a1 = x4[xb_i + 1];
+            float dg = gpu_dot_u2x8(pg & 0xFFFFU, 8388608.0f, a0, a1);
+            float du = gpu_dot_u2x8(pu & 0xFFFFU, 8388608.0f, a0, a1);
+            float sx = gpu_sum_f4x2(a0, a1);
+            a0 = x4[xb_i + 2]; a1 = x4[xb_i + 3];
+            dg += gpu_dot_u2x8(pg >> 16, 8388608.0f, a0, a1);
+            du += gpu_dot_u2x8(pu >> 16, 8388608.0f, a0, a1);
+            sx += gpu_sum_f4x2(a0, a1);
+            ag += scg * (dg - zpg * sx);
+            au += scu * (du - zpu * sx);
+        }
+    } else {
+        for (int c = lane; c < K; c += 32) {
+            int g = c / group_size;
+            float zpg = hz ? gpu_fp16_bits_to_f32(zgr[g]) : 2.0f;
+            float zpu = hz ? gpu_fp16_bits_to_f32(zur[g]) : 2.0f;
+            ag += gpu_fp16_bits_to_f32(sgr[g]) * ((float)((wgr[c >> 2] >> ((c & 3) * 2)) & 3U) - zpg) * x[c];
+            au += gpu_fp16_bits_to_f32(sur[g]) * ((float)((wur[c >> 2] >> ((c & 3) * 2)) & 3U) - zpu) * x[c];
+        }
+    }
+    int hg_hot = 0, hu_hot = 0;
+    if (hg_en) {
+        uint32_t htg = (uint32_t)((flag_g >> 16) & 0xFFFF);
+        if (htg != 0U && (gp1 - gp0) > htg) hg_hot = 1;
+        else ag += gpu_sl_v2_sparse_u16k8(gp0, gp1, g_qp, rg_tc, rg_ent, x, sm_pref[wid], m, K, lane, (flag_g >> 4) & 1);
+    }
+    if (hu_en) {
+        uint32_t htu = (uint32_t)((flag_u >> 16) & 0xFFFF);
+        if (htu != 0U && (up1 - up0) > htu) hu_hot = 1;
+        else au += gpu_sl_v2_sparse_u16k8(up0, up1, u_qp, ru_tc, ru_ent, x, sm_pref[wid], m, K, lane, (flag_u >> 4) & 1);
+    }
+    ag = gpu_warp_sum(ag);
+    au = gpu_warp_sum(au);
+    if (lane == 0) {
+        if (hg_hot || hu_hot) {
+            hot_gu[m] = ag;
+            hot_gu[M + m] = au;
+        } else {
+            out[m] = (ag / (1.0f + gpu_expf(-ag))) * au;
+        }
+    }
+}
+
+/* Unified deterministic race-free Split-Lattice v2 (INT2/INT3/INT4 + u16k8) -> BF16 dequant.
+ * One CTA (256 threads) per row; exact FP32 dense + 2^q * sum(k_splits) before BF16 round!
+ * Each thread owns disjoint 256-col tile(s), guaranteeing zero races on duplicate split cols.
+ * Grid=(M, 1, 1), Block=(256, 1, 1) */
+extern "C" __global__ void gpu_sl_v2_dequant_bf16(
+    const uint8_t * __restrict__ W_pk,
+    const uint8_t * __restrict__ W_aux, /* W_hi1 for bits=3, zeros_fp16 (as uint16_t*) for bits=2 asym */
+    const uint16_t * __restrict__ scales_fp16,
+    const uint32_t * __restrict__ k_row_ptr,
+    const uint8_t * __restrict__ k_tile_cnt,
+    const uint16_t * __restrict__ k_entries,
+    const int8_t * __restrict__ k_q_exp,
+    uint16_t * __restrict__ W_out,
+    int32_t M, int32_t K, int32_t group_size, int32_t flag
+) {
+    int m = gpu_bid_x();
+    if (m >= M) return;
+    int tid = gpu_tid_x();
+    int bits = flag & 0xF;
+    int tile_u16 = (flag >> 4) & 1;
+    int has_k = (flag >> 8) & 1;
+    int has_zero = (flag >> 12) & 1;
+    int ng = K / group_size;
+    const uint16_t *srow = scales_fp16 + (int64_t)m * ng;
+    uint16_t *orow = W_out + (int64_t)m * K;
+
+    if (bits == 4) {
+        const uint8_t *wrow = W_pk + (int64_t)m * (K >> 1);
+        int half_k = K >> 1;
+        uint32_t *o32 = (uint32_t *)orow;
+        for (int b = tid; b < half_k; b += 256) {
+            uint8_t pk = wrow[b];
+            int c0 = b << 1;
+            float s0 = gpu_fp16_bits_to_f32(srow[c0 / group_size]);
+            float s1 = gpu_fp16_bits_to_f32(srow[(c0 + 1) / group_size]);
+            o32[b] = gpu_f32x2_to_bf16x2(s0 * ((float)(pk & 0xFU) - 8.0f), s1 * ((float)((pk >> 4) & 0xFU) - 8.0f));
+        }
+    } else if (bits == 3) {
+        const uint8_t *lor = W_pk + (int64_t)m * (K >> 2);
+        const uint8_t *hir = W_aux + (int64_t)m * (K >> 3);
+        for (int c = tid; c < K; c += 256) {
+            uint32_t u = ((uint32_t)(lor[c >> 2] >> ((c & 3) * 2)) & 3U)
+                       | (((uint32_t)(hir[c >> 3] >> (c & 7)) & 1U) << 2);
+            orow[c] = gpu_f32_to_bf16(gpu_fp16_bits_to_f32(srow[c / group_size]) * ((float)u - 4.0f));
+        }
+    } else {
+        const uint8_t *wrow = W_pk + (int64_t)m * (K >> 2);
+        const uint16_t *zrow = has_zero ? ((const uint16_t *)W_aux + (int64_t)m * ng) : (const uint16_t *)0;
+        for (int c = tid; c < K; c += 256) {
+            uint32_t u = (uint32_t)(wrow[c >> 2] >> ((c & 3) * 2)) & 3U;
+            int g = c / group_size;
+            float zp = has_zero ? gpu_fp16_bits_to_f32(zrow[g]) : 2.0f;
+            orow[c] = gpu_f32_to_bf16(gpu_fp16_bits_to_f32(srow[g]) * ((float)u - zp));
+        }
+    }
+
+    if (!has_k) return;
+    gpu_syncthreads();
+    uint32_t p0 = k_row_ptr[m], p1 = k_row_ptr[m + 1];
+    if (p0 >= p1) return;
+    int n_tiles = (K + 255) >> 8;
+    float q_phys = gpu_pow2_i8(k_q_exp[m]);
+    const uint8_t *tc8 = tile_u16 ? (const uint8_t *)0 : (k_tile_cnt + (int64_t)m * n_tiles);
+    const uint16_t *tc16 = tile_u16 ? ((const uint16_t *)k_tile_cnt + (int64_t)m * n_tiles) : (const uint16_t *)0;
+
+    for (int t = tid; t < n_tiles; t += 256) {
+        uint32_t cnt = tile_u16 ? (uint32_t)tc16[t] : (uint32_t)tc8[t];
+        if (cnt == 0) continue;
+        uint32_t start = p0;
+        for (int pt = 0; pt < t; pt++) start += tile_u16 ? (uint32_t)tc16[pt] : (uint32_t)tc8[pt];
+        uint32_t end = start + cnt;
+        uint32_t j = start;
+        while (j < end) {
+            uint16_t e0 = k_entries[j];
+            int lc = (int)(e0 >> 8);
+            int32_t ksum = (int32_t)(int8_t)(e0 & 0xFFU);
+            j++;
+            while (j < end && (int)(k_entries[j] >> 8) == lc) {
+                ksum += (int32_t)(int8_t)(k_entries[j] & 0xFFU);
+                j++;
+            }
+            int col = (t << 8) | lc;
+            int g = col / group_size;
+            float sc = gpu_fp16_bits_to_f32(srow[g]);
+            float dv;
+            if (bits == 4) {
+                uint8_t pk = W_pk[(int64_t)m * (K >> 1) + (col >> 1)];
+                int u = (col & 1) ? (int)((pk >> 4) & 0xFU) : (int)(pk & 0xFU);
+                dv = sc * ((float)u - 8.0f);
+            } else if (bits == 3) {
+                uint32_t u = ((uint32_t)(W_pk[(int64_t)m * (K >> 2) + (col >> 2)] >> ((col & 3) * 2)) & 3U)
+                           | (((uint32_t)(W_aux[(int64_t)m * (K >> 3) + (col >> 3)] >> (col & 7)) & 1U) << 2);
+                dv = sc * ((float)u - 4.0f);
+            } else {
+                uint32_t u = (uint32_t)(W_pk[(int64_t)m * (K >> 2) + (col >> 2)] >> ((col & 3) * 2)) & 3U;
+                float zp = has_zero ? gpu_fp16_bits_to_f32(((const uint16_t *)W_aux)[(int64_t)m * ng + g]) : 2.0f;
+                dv = sc * ((float)u - zp);
+            }
+            orow[col] = gpu_f32_to_bf16(dv + (float)ksum * q_phys);
+        }
+    }
+}
+
+/* Parallel per-tile sparse scatter-add for rare straggler rows (row_nnz > hot_thresh).
+ * Each warp processes one nonempty 256-col tile of a hot row (zero SMEM, zero binary search!).
+ * `hot_tiles`: (n_hot_tiles, 4) uint32 = [row_m, tile_t, p_start, cnt].
+ * Grid=(ceil(n_hot_tiles/4), 1, 1), Block=(128, 1, 1) */
+extern "C" __global__ void gpu_sl_v2_hot_tile_add_f32(
+    const uint32_t * __restrict__ hot_tiles,
+    const uint16_t * __restrict__ k_entries,
+    const int8_t * __restrict__ k_q_exp,
+    const float * __restrict__ x,
+    float * __restrict__ y,
+    int32_t n_hot_tiles
+) {
+    int tid = gpu_tid_x(), wid = tid >> 5, lane = tid & 31;
+    int hi = gpu_bid_x() * 4 + wid;
+    if (hi >= n_hot_tiles) return;
+    const uint32_t *ht = hot_tiles + (int64_t)hi * 4;
+    uint32_t m = ht[0], t = ht[1], p_start = ht[2], cnt = ht[3];
+    int col_base = (int)(t << 8);
+    float acc = 0.0f;
+    for (uint32_t j = (uint32_t)lane; j < cnt; j += 32U) {
+        uint16_t e = k_entries[p_start + j];
+        acc += gpu_i8_to_f32_fast((uint32_t)(e & 0xFFU)) * x[col_base | (int)(e >> 8)];
+    }
+    acc = gpu_warp_sum(acc);
+    if (lane == 0) {
+        gpu_atomic_add_f32(&y[m], acc * gpu_pow2_i8(k_q_exp[m]));
+    }
+}
+
+/* Finalize SwiGLU for the small subset of rows where gate or up exceeded `hot_thresh`.
+ * Grid=(ceil(n_hot_rows/64), 1, 1), Block=(64, 1, 1) */
+extern "C" __global__ void gpu_sl_v2_hot_swiglu_finish_f32(
+    const uint32_t * __restrict__ hot_rows,
+    const float * __restrict__ hot_gu,
+    float * __restrict__ out,
+    int32_t M, int32_t n_hot_rows
+) {
+    int i = gpu_bid_x() * 64 + gpu_tid_x();
+    if (i >= n_hot_rows) return;
+    uint32_t m = hot_rows[i];
+    float ag = hot_gu[m];
+    float au = hot_gu[M + m];
+    out[m] = (ag / (1.0f + gpu_expf(-ag))) * au;
+}
+
+/* ---- Q6_0 Plane-Split (`w_lo4` K/2 + `w_hi2` K/4 + FP16 scales g=32 = 6.50 bpw) ---- */
+
+extern "C" __global__ void gpu_embed_tok_q6_0(
+    const uint8_t * __restrict__ W_lo4,
+    const uint8_t * __restrict__ W_hi2,
+    const uint16_t * __restrict__ scales_fp16,
+    const int32_t * __restrict__ toks,
+    float * __restrict__ out,
+    int32_t T, int32_t D, int32_t group_size
+) {
+    int d = gpu_bid_x() * 256 + gpu_tid_x();
+    int t = gpu_bid_y();
+    if (t >= T || d >= D) return;
+    int32_t tok = toks[t];
+    uint8_t lo = W_lo4[(int64_t)tok * (D >> 1) + (d >> 1)];
+    uint8_t hi = W_hi2[(int64_t)tok * (D >> 2) + (d >> 2)];
+    uint32_t u = ((d & 1) ? ((uint32_t)(lo >> 4) & 0xFU) : ((uint32_t)lo & 0xFU))
+               | (((uint32_t)(hi >> ((d & 3) * 2)) & 3U) << 4);
+    int ng = D / group_size;
+    float sc = gpu_fp16_bits_to_f32(scales_fp16[(int64_t)tok * ng + (d / group_size)]);
+    out[(int64_t)t * D + d] = sc * ((float)u - 32.0f);
+}
+
+extern "C" __global__ void gpu_q6_0_gemv_f32(
+    const uint8_t * __restrict__ W_lo4,
+    const uint8_t * __restrict__ W_hi2,
+    const uint16_t * __restrict__ scales_fp16,
+    const float * __restrict__ bias,
+    const float * __restrict__ x,
+    float * __restrict__ y,
+    int32_t M, int32_t K, int32_t group_size, int32_t accum
+) {
+    int tid = gpu_tid_x(), wid = tid >> 5, lane = tid & 31;
+    int m = gpu_bid_x() * 4 + wid;
+    if (m >= M) return;
+    int ng = K / group_size;
+    const uint8_t *lor = W_lo4 + (int64_t)m * (K >> 1);
+    const uint8_t *hir = W_hi2 + (int64_t)m * (K >> 2);
+    const uint16_t *srow = scales_fp16 + (int64_t)m * ng;
+    float acc = 0.0f;
+    if ((K & 7) == 0 && group_size >= 8 && (group_size & (group_size - 1)) == 0) {
+        const uint32_t *lo32 = (const uint32_t *)lor;
+        const uint16_t *hi16 = (const uint16_t *)hir;
+        const gpu_f4 *x4 = (const gpu_f4 *)x;
+        int n_words = K >> 3;
+        int shift = gpu_ctz_pow2(group_size >> 3);
+        for (int w = lane; w < n_words; w += 32) {
+            uint32_t lo = lo32[w];
+            uint32_t hi = (uint32_t)hi16[w];
+            float sc = gpu_fp16_bits_to_f32(srow[w >> shift]);
+            gpu_f4 xa = x4[w << 1], xb = x4[(w << 1) | 1];
+            float d = gpu_u_to_f32_bias((lo & 0xFU) | ((hi & 3U) << 4), 8388640.0f)                 * xa.x
+                    + gpu_u_to_f32_bias(((lo >> 4) & 0xFU) | (((hi >> 2) & 3U) << 4), 8388640.0f)   * xa.y
+                    + gpu_u_to_f32_bias(((lo >> 8) & 0xFU) | (((hi >> 4) & 3U) << 4), 8388640.0f)   * xa.z
+                    + gpu_u_to_f32_bias(((lo >> 12) & 0xFU) | (((hi >> 6) & 3U) << 4), 8388640.0f)  * xa.w
+                    + gpu_u_to_f32_bias(((lo >> 16) & 0xFU) | (((hi >> 8) & 3U) << 4), 8388640.0f)  * xb.x
+                    + gpu_u_to_f32_bias(((lo >> 20) & 0xFU) | (((hi >> 10) & 3U) << 4), 8388640.0f) * xb.y
+                    + gpu_u_to_f32_bias(((lo >> 24) & 0xFU) | (((hi >> 12) & 3U) << 4), 8388640.0f) * xb.z
+                    + gpu_u_to_f32_bias(((lo >> 28) & 0xFU) | (((hi >> 14) & 3U) << 4), 8388640.0f) * xb.w;
+            acc += sc * d;
+        }
+    } else {
+        for (int c = lane; c < K; c += 32) {
+            uint8_t lo = lor[c >> 1], hi = hir[c >> 2];
+            uint32_t u = ((c & 1) ? ((uint32_t)(lo >> 4) & 0xFU) : ((uint32_t)lo & 0xFU))
+                       | (((uint32_t)(hi >> ((c & 3) * 2)) & 3U) << 4);
+            acc += gpu_fp16_bits_to_f32(srow[c / group_size]) * ((float)u - 32.0f) * x[c];
+        }
+    }
+    acc = gpu_warp_sum(acc);
+    if (lane == 0) {
+        if (bias != (const float *)0) acc += bias[m];
+        y[m] = accum ? (y[m] + acc) : acc;
+    }
+}
+
+extern "C" __global__ void gpu_q6_0_dequant_bf16(
+    const uint8_t * __restrict__ W_lo4,
+    const uint8_t * __restrict__ W_hi2,
+    const uint16_t * __restrict__ scales_fp16,
+    uint16_t * __restrict__ W_out,
+    int32_t M, int32_t K, int32_t group_size
+) {
+    int64_t idx = (int64_t)gpu_bid_x() * 256 + gpu_tid_x();
+    int64_t half_k = K >> 1;
+    if (idx >= (int64_t)M * half_k) return;
+    int32_t m = (int32_t)(idx / half_k);
+    int32_t c0 = (int32_t)(idx - (int64_t)m * half_k) << 1;
+    int32_t ng = K / group_size;
+    uint8_t lo = W_lo4[idx];
+    uint8_t hi = W_hi2[(int64_t)m * (K >> 2) + (c0 >> 2)];
+    int hshift = (c0 & 3) * 2;
+    uint32_t u0 = ((uint32_t)lo & 0xFU) | (((uint32_t)(hi >> hshift) & 3U) << 4);
+    uint32_t u1 = (((uint32_t)lo >> 4) & 0xFU) | (((uint32_t)(hi >> (hshift + 2)) & 3U) << 4);
+    float s0 = gpu_fp16_bits_to_f32(scales_fp16[(int64_t)m * ng + (c0 / group_size)]);
+    float s1 = gpu_fp16_bits_to_f32(scales_fp16[(int64_t)m * ng + ((c0 + 1) / group_size)]);
+    ((uint32_t *)W_out)[idx] = gpu_f32x2_to_bf16x2(s0 * ((float)u0 - 32.0f), s1 * ((float)u1 - 32.0f));
+}

@@ -176,6 +176,38 @@ class TorusGpuBackend:
         "gpu_kv_decode_attn_indirect",
         "gpu_argmax_and_advance",
         "gpu_qk_norm_rope_kv_append_indirect",
+        "gpu_add_bias_rows_f32",
+        "gpu_embed_tok_bf16",
+        "gpu_bf16_gemv_f32",
+        "gpu_bf16_swiglu_gemv_f32",
+        "gpu_grouped_int4_gemv_f32",
+        "gpu_grouped_int4_swiglu_gemv_f32",
+        "gpu_grouped_int4_dequant_bf16",
+        "gpu_split_lattice_dequant_bf16",
+        "gpu_rope_half_kv_write_gqa",
+        "gpu_rope_half_kv_write_gqa_indirect",
+        "gpu_gqa_causal_attn_fwd_bf16kv",
+        "gpu_gqa_decode_attn_bf16kv_indirect",
+        "gpu_nll_from_logits_f32",
+        "gpu_gqa_decode_split_s1_indirect",
+        "gpu_gqa_decode_split_s2_indirect",
+        "gpu_embed_tok_grouped_int4",
+        "gpu_embed_tok_q8_0",
+        "gpu_q8_0_gemv_f32",
+        "gpu_q8_0_dequant_bf16",
+        "gpu_copy_cols_f32",
+        "gpu_sl_v2_int4_gemv_f32",
+        "gpu_sl_v2_int4_swiglu_gemv_f32",
+        "gpu_sl_v2_int3_gemv_f32",
+        "gpu_sl_v2_int3_swiglu_gemv_f32",
+        "gpu_sl_v2_int2_gemv_f32",
+        "gpu_sl_v2_int2_swiglu_gemv_f32",
+        "gpu_sl_v2_hot_tile_add_f32",
+        "gpu_sl_v2_hot_swiglu_finish_f32",
+        "gpu_sl_v2_dequant_bf16",
+        "gpu_embed_tok_q6_0",
+        "gpu_q6_0_gemv_f32",
+        "gpu_q6_0_dequant_bf16",
     )
 
     def _err_str(self, rc: int) -> str:
@@ -230,6 +262,8 @@ class TorusGpuBackend:
         self._mem_pool: dict[int, list[int]] = {}
         self._mem_pool_bytes: int = 0
         self._bf16_pool: dict[int, GpuBuffer] = {}
+        self.cur_live_bytes: int = 0
+        self.peak_live_bytes: int = 0
         try:
             _, total_vram = self.mem_info()
             self._mem_pool_limit = min(6 * 1024 * 1024 * 1024, max(512 * 1024 * 1024, total_vram // 2))
@@ -296,6 +330,15 @@ class TorusGpuBackend:
             raise TorusGpuError(f"cuMemGetInfo_v2 failed: {self._err_str(rc)}")
         return int(free_b.value), int(tot_b.value)
 
+    def vram_used_bytes(self) -> int:
+        """Return `total - free` GPU VRAM bytes via `cuMemGetInfo_v2` (device-wide)."""
+        free_b, tot_b = self.mem_info()
+        return tot_b - free_b
+
+    def reset_peak_memory(self) -> None:
+        """Reset `peak_live_bytes` (tracked live `GpuBuffer` allocations) to current usage."""
+        self.peak_live_bytes = self.cur_live_bytes
+
     @staticmethod
     def _compile_ptx(cu_path: Path, arch: str) -> tuple[bytes, str]:
         clang = shutil.which("clang++") or shutil.which("clang")
@@ -335,6 +378,9 @@ class TorusGpuBackend:
         bucket = self._mem_pool.get(alloc_bytes)
         if bucket:
             self._mem_pool_bytes -= alloc_bytes
+            self.cur_live_bytes += alloc_bytes
+            if self.cur_live_bytes > self.peak_live_bytes:
+                self.peak_live_bytes = self.cur_live_bytes
             return ctypes.c_uint64(bucket.pop())
         dev_ptr = ctypes.c_uint64(0)
         rc = self.cu.cuMemAlloc_v2(ctypes.byref(dev_ptr), ctypes.c_size_t(alloc_bytes))
@@ -343,11 +389,15 @@ class TorusGpuBackend:
             rc = self.cu.cuMemAlloc_v2(ctypes.byref(dev_ptr), ctypes.c_size_t(alloc_bytes))
             if rc != 0:
                 raise TorusGpuError(f"cuMemAlloc_v2({alloc_bytes} bytes) failed with CUDA error {rc}")
+        self.cur_live_bytes += alloc_bytes
+        if self.cur_live_bytes > self.peak_live_bytes:
+            self.peak_live_bytes = self.cur_live_bytes
         return dev_ptr
 
     def _free_raw(self, ptr: ctypes.c_uint64, alloc_bytes: int) -> None:
         if not self.alive:
             return
+        self.cur_live_bytes = max(0, self.cur_live_bytes - alloc_bytes)
         if self._mem_pool_bytes + alloc_bytes <= self._mem_pool_limit:
             self._mem_pool.setdefault(alloc_bytes, []).append(int(ptr.value))
             self._mem_pool_bytes += alloc_bytes
@@ -891,6 +941,231 @@ class TorusGpuBackend:
              ctypes.c_uint64(V_cache.ptr.value), ctypes.c_uint64(out_tok.ptr.value),
              ctypes.c_int32(H), ctypes.c_int32(max_T), ctypes.c_int32(cur_len),
              ctypes.c_int32(Dh), ctypes.c_float(scale)],
+        )
+
+
+    def add_bias_rows(self, Y: GpuBuffer, bias: GpuBuffer, T: int, N: int) -> None:
+        self._launch(
+            "gpu_add_bias_rows_f32", (_ceil_div(N, 256), T, 1), (256, 1, 1),
+            [ctypes.c_uint64(Y.ptr.value), ctypes.c_uint64(bias.ptr.value), ctypes.c_int32(T), ctypes.c_int32(N)],
+        )
+
+    def embed_tok_bf16(self, W_emb: GpuBuffer, toks: GpuBuffer, out: GpuBuffer, T: int, D: int) -> None:
+        self._launch(
+            "gpu_embed_tok_bf16", (_ceil_div(D, 256), T, 1), (256, 1, 1),
+            [ctypes.c_uint64(W_emb.ptr.value), ctypes.c_uint64(toks.ptr.value),
+             ctypes.c_uint64(out.ptr.value), ctypes.c_int32(T), ctypes.c_int32(D)],
+        )
+
+    def bf16_gemv(
+        self, W_bf16: GpuBuffer, x: GpuBuffer, y: GpuBuffer, M: int, K: int,
+        bias: GpuBuffer | None = None, accum: int = 0
+    ) -> None:
+        bp = bias.ptr.value if bias is not None else 0
+        self._launch(
+            "gpu_bf16_gemv_f32", (_ceil_div(M, 4), 1, 1), (128, 1, 1),
+            [ctypes.c_uint64(W_bf16.ptr.value), ctypes.c_uint64(bp), ctypes.c_uint64(x.ptr.value),
+             ctypes.c_uint64(y.ptr.value), ctypes.c_int32(M), ctypes.c_int32(K), ctypes.c_int32(accum)],
+        )
+
+    def grouped_int4_gemv(
+        self, W_pk: GpuBuffer, scales_bf16: GpuBuffer, zeros_bf16: GpuBuffer | None,
+        x: GpuBuffer, y: GpuBuffer, M: int, K: int, group_size: int,
+        bias: GpuBuffer | None = None, accum: int = 0
+    ) -> None:
+        hz = 1 if zeros_bf16 is not None else 0
+        zp = zeros_bf16.ptr.value if zeros_bf16 is not None else 0
+        bp = bias.ptr.value if bias is not None else 0
+        self._launch(
+            "gpu_grouped_int4_gemv_f32", (_ceil_div(M, 4), 1, 1), (128, 1, 1),
+            [ctypes.c_uint64(W_pk.ptr.value), ctypes.c_uint64(scales_bf16.ptr.value),
+             ctypes.c_uint64(zp), ctypes.c_uint64(bp), ctypes.c_uint64(x.ptr.value),
+             ctypes.c_uint64(y.ptr.value), ctypes.c_int32(M), ctypes.c_int32(K),
+             ctypes.c_int32(group_size), ctypes.c_int32(hz), ctypes.c_int32(accum)],
+        )
+
+    def grouped_int4_dequant_bf16(
+        self, W_pk: GpuBuffer, scales_bf16: GpuBuffer, zeros_bf16: GpuBuffer | None,
+        W_out: GpuBuffer, M: int, K: int, group_size: int
+    ) -> None:
+        hz = 1 if zeros_bf16 is not None else 0
+        zp = zeros_bf16.ptr.value if zeros_bf16 is not None else 0
+        n_bytes = M * (K >> 1)
+        self._launch(
+            "gpu_grouped_int4_dequant_bf16", (_ceil_div(n_bytes, 256), 1, 1), (256, 1, 1),
+            [ctypes.c_uint64(W_pk.ptr.value), ctypes.c_uint64(scales_bf16.ptr.value),
+             ctypes.c_uint64(zp), ctypes.c_uint64(W_out.ptr.value),
+             ctypes.c_int32(M), ctypes.c_int32(K), ctypes.c_int32(group_size), ctypes.c_int32(hz)],
+        )
+
+    def split_lattice_dequant_bf16(
+        self, W_pk: GpuBuffer, scales: GpuBuffer, k_row_ptr: GpuBuffer | None,
+        k_col_val: GpuBuffer | None, W_out: GpuBuffer, M: int, K: int, q_phys: float
+    ) -> None:
+        hk = 1 if (k_row_ptr is not None and k_col_val is not None and k_col_val.size > 0) else 0
+        rp = k_row_ptr.ptr.value if hk and k_row_ptr is not None else 0
+        cv = k_col_val.ptr.value if hk and k_col_val is not None else 0
+        self._launch(
+            "gpu_split_lattice_dequant_bf16", (M, 1, 1), (256, 1, 1),
+            [ctypes.c_uint64(W_pk.ptr.value), ctypes.c_uint64(scales.ptr.value),
+             ctypes.c_uint64(rp), ctypes.c_uint64(cv), ctypes.c_uint64(W_out.ptr.value),
+             ctypes.c_int32(M), ctypes.c_int32(K), ctypes.c_float(q_phys), ctypes.c_int32(hk)],
+        )
+
+    def rope_half_kv_write_gqa(
+        self, Q: GpuBuffer, K: GpuBuffer, V: GpuBuffer,
+        K_cache: GpuBuffer, V_cache: GpuBuffer, cos_tab: GpuBuffer, sin_tab: GpuBuffer,
+        T: int, start_pos: int, H: int, H_kv: int, Dh: int, max_T: int
+    ) -> None:
+        self._launch(
+            "gpu_rope_half_kv_write_gqa", (T, H, 1), (64, 1, 1),
+            [ctypes.c_uint64(Q.ptr.value), ctypes.c_uint64(K.ptr.value), ctypes.c_uint64(V.ptr.value),
+             ctypes.c_uint64(K_cache.ptr.value), ctypes.c_uint64(V_cache.ptr.value),
+             ctypes.c_uint64(cos_tab.ptr.value), ctypes.c_uint64(sin_tab.ptr.value),
+             ctypes.c_int32(T), ctypes.c_int32(start_pos), ctypes.c_int32(H),
+             ctypes.c_int32(H_kv), ctypes.c_int32(Dh), ctypes.c_int32(max_T)],
+        )
+
+    def gqa_causal_attn_fwd_bf16kv(
+        self, Q: GpuBuffer, K_cache: GpuBuffer, V_cache: GpuBuffer, O: GpuBuffer,
+        T_q: int, start_pos: int, H: int, H_kv: int, Dh: int, max_T: int
+    ) -> None:
+        scale = 1.0 / math.sqrt(float(Dh))
+        self._launch(
+            "gpu_gqa_causal_attn_fwd_bf16kv", (_ceil_div(T_q, 8), H, 1), (256, 1, 1),
+            [ctypes.c_uint64(Q.ptr.value), ctypes.c_uint64(K_cache.ptr.value),
+             ctypes.c_uint64(V_cache.ptr.value), ctypes.c_uint64(O.ptr.value),
+             ctypes.c_int32(T_q), ctypes.c_int32(start_pos), ctypes.c_int32(H),
+             ctypes.c_int32(H_kv), ctypes.c_int32(Dh), ctypes.c_int32(max_T), ctypes.c_float(scale)],
+        )
+
+    def embed_tok_grouped_int4(
+        self, W_pk: GpuBuffer, scales_fp16: GpuBuffer, zeros_fp16: GpuBuffer | None,
+        toks: GpuBuffer, out: GpuBuffer, T: int, D: int, group_size: int
+    ) -> None:
+        hz = 1 if zeros_fp16 is not None else 0
+        zp = zeros_fp16.ptr.value if zeros_fp16 is not None else 0
+        self._launch(
+            "gpu_embed_tok_grouped_int4", (_ceil_div(D, 256), T, 1), (256, 1, 1),
+            [ctypes.c_uint64(W_pk.ptr.value), ctypes.c_uint64(scales_fp16.ptr.value), ctypes.c_uint64(zp),
+             ctypes.c_uint64(toks.ptr.value), ctypes.c_uint64(out.ptr.value),
+             ctypes.c_int32(T), ctypes.c_int32(D), ctypes.c_int32(group_size), ctypes.c_int32(hz)],
+        )
+
+    def embed_tok_q8_0(
+        self, W_q8: GpuBuffer, scales_fp16: GpuBuffer, toks: GpuBuffer, out: GpuBuffer,
+        T: int, D: int, group_size: int
+    ) -> None:
+        self._launch(
+            "gpu_embed_tok_q8_0", (_ceil_div(D, 256), T, 1), (256, 1, 1),
+            [ctypes.c_uint64(W_q8.ptr.value), ctypes.c_uint64(scales_fp16.ptr.value),
+             ctypes.c_uint64(toks.ptr.value), ctypes.c_uint64(out.ptr.value),
+             ctypes.c_int32(T), ctypes.c_int32(D), ctypes.c_int32(group_size)],
+        )
+
+    def q8_0_gemv(
+        self, W_q8: GpuBuffer, scales_fp16: GpuBuffer, x: GpuBuffer, y: GpuBuffer,
+        M: int, K: int, group_size: int, bias: GpuBuffer | None = None, accum: int = 0
+    ) -> None:
+        bp = bias.ptr.value if bias is not None else 0
+        self._launch(
+            "gpu_q8_0_gemv_f32", (_ceil_div(M, 4), 1, 1), (128, 1, 1),
+            [ctypes.c_uint64(W_q8.ptr.value), ctypes.c_uint64(scales_fp16.ptr.value),
+             ctypes.c_uint64(bp), ctypes.c_uint64(x.ptr.value), ctypes.c_uint64(y.ptr.value),
+             ctypes.c_int32(M), ctypes.c_int32(K), ctypes.c_int32(group_size), ctypes.c_int32(accum)],
+        )
+
+    def q8_0_dequant_bf16_ptr(
+        self, w_ptr: int, s_ptr: int, W_out: GpuBuffer, M: int, K: int, group_size: int
+    ) -> None:
+        n_bytes = M * (K >> 1)
+        self._launch(
+            "gpu_q8_0_dequant_bf16", (_ceil_div(n_bytes, 256), 1, 1), (256, 1, 1),
+            [ctypes.c_uint64(w_ptr), ctypes.c_uint64(s_ptr), ctypes.c_uint64(W_out.ptr.value),
+             ctypes.c_int32(M), ctypes.c_int32(K), ctypes.c_int32(group_size)],
+        )
+
+    def embed_tok_q6_0(
+        self, W_lo4: GpuBuffer, W_hi2: GpuBuffer, scales_fp16: GpuBuffer,
+        toks: GpuBuffer, out: GpuBuffer, T: int, D: int, group_size: int
+    ) -> None:
+        self._launch(
+            "gpu_embed_tok_q6_0", (_ceil_div(D, 256), T, 1), (256, 1, 1),
+            [ctypes.c_uint64(W_lo4.ptr.value), ctypes.c_uint64(W_hi2.ptr.value),
+             ctypes.c_uint64(scales_fp16.ptr.value), ctypes.c_uint64(toks.ptr.value),
+             ctypes.c_uint64(out.ptr.value), ctypes.c_int32(T), ctypes.c_int32(D),
+             ctypes.c_int32(group_size)],
+        )
+
+    def q6_0_gemv(
+        self, W_lo4: GpuBuffer, W_hi2: GpuBuffer, scales_fp16: GpuBuffer, x: GpuBuffer, y: GpuBuffer,
+        M: int, K: int, group_size: int, bias: GpuBuffer | None = None, accum: int = 0
+    ) -> None:
+        bp = bias.ptr.value if bias is not None else 0
+        self._launch(
+            "gpu_q6_0_gemv_f32", (_ceil_div(M, 4), 1, 1), (128, 1, 1),
+            [ctypes.c_uint64(W_lo4.ptr.value), ctypes.c_uint64(W_hi2.ptr.value),
+             ctypes.c_uint64(scales_fp16.ptr.value), ctypes.c_uint64(bp),
+             ctypes.c_uint64(x.ptr.value), ctypes.c_uint64(y.ptr.value),
+             ctypes.c_int32(M), ctypes.c_int32(K), ctypes.c_int32(group_size), ctypes.c_int32(accum)],
+        )
+
+    def q6_0_dequant_bf16_ptr(
+        self, lo_ptr: int, hi_ptr: int, s_ptr: int, W_out: GpuBuffer, M: int, K: int, group_size: int
+    ) -> None:
+        n_bytes = M * (K >> 1)
+        self._launch(
+            "gpu_q6_0_dequant_bf16", (_ceil_div(n_bytes, 256), 1, 1), (256, 1, 1),
+            [ctypes.c_uint64(lo_ptr), ctypes.c_uint64(hi_ptr), ctypes.c_uint64(s_ptr),
+             ctypes.c_uint64(W_out.ptr.value), ctypes.c_int32(M), ctypes.c_int32(K),
+             ctypes.c_int32(group_size)],
+        )
+
+    def sl_v2_dequant_bf16(
+        self, w_pk: GpuBuffer, w_aux: GpuBuffer | None, scales_fp16: GpuBuffer,
+        k_row_ptr: GpuBuffer | None, k_tile_cnt: GpuBuffer | None,
+        k_entries: GpuBuffer | None, k_q_exp: GpuBuffer | None,
+        W_out: GpuBuffer, M: int, K: int, group_size: int, flag: int
+    ) -> None:
+        self._launch(
+            "gpu_sl_v2_dequant_bf16", (M, 1, 1), (256, 1, 1),
+            [ctypes.c_uint64(w_pk.ptr.value),
+             ctypes.c_uint64(w_aux.ptr.value if w_aux is not None else 0),
+             ctypes.c_uint64(scales_fp16.ptr.value),
+             ctypes.c_uint64(k_row_ptr.ptr.value if k_row_ptr is not None else 0),
+             ctypes.c_uint64(k_tile_cnt.ptr.value if k_tile_cnt is not None else 0),
+             ctypes.c_uint64(k_entries.ptr.value if k_entries is not None else 0),
+             ctypes.c_uint64(k_q_exp.ptr.value if k_q_exp is not None else 0),
+             ctypes.c_uint64(W_out.ptr.value),
+             ctypes.c_int32(M), ctypes.c_int32(K), ctypes.c_int32(group_size), ctypes.c_int32(flag)],
+        )
+
+    def grouped_int4_dequant_bf16_ptr(
+        self, w_ptr: int, s_ptr: int, z_ptr: int, has_zero: int, W_out: GpuBuffer,
+        M: int, K: int, group_size: int
+    ) -> None:
+        n_bytes = M * (K >> 1)
+        self._launch(
+            "gpu_grouped_int4_dequant_bf16", (_ceil_div(n_bytes, 256), 1, 1), (256, 1, 1),
+            [ctypes.c_uint64(w_ptr), ctypes.c_uint64(s_ptr), ctypes.c_uint64(z_ptr),
+             ctypes.c_uint64(W_out.ptr.value), ctypes.c_int32(M), ctypes.c_int32(K),
+             ctypes.c_int32(group_size), ctypes.c_int32(has_zero)],
+        )
+
+    def copy_cols_f32(self, src: GpuBuffer, dst: GpuBuffer, T: int, vn: int, V: int, v0: int) -> None:
+        self._launch(
+            "gpu_copy_cols_f32", (_ceil_div(vn, 256), T, 1), (256, 1, 1),
+            [ctypes.c_uint64(src.ptr.value), ctypes.c_uint64(dst.ptr.value),
+             ctypes.c_int32(T), ctypes.c_int32(vn), ctypes.c_int32(V), ctypes.c_int32(v0)],
+        )
+
+    def nll_from_logits(
+        self, logits: GpuBuffer, targets: GpuBuffer, nll_out: GpuBuffer, T: int, V: int
+    ) -> None:
+        self._launch(
+            "gpu_nll_from_logits_f32", (T, 1, 1), (256, 1, 1),
+            [ctypes.c_uint64(logits.ptr.value), ctypes.c_uint64(targets.ptr.value),
+             ctypes.c_uint64(nll_out.ptr.value), ctypes.c_int32(T), ctypes.c_int32(V)],
         )
 
 
