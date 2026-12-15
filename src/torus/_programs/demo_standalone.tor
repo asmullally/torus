@@ -1,0 +1,8 @@
+// Standalone native ELF demo executable compiled by `torusc run`
+fn main() -> i32 {
+    let x: dyadic<2, 4> = 3.14159;      // Snaps statically to 3.25 (multiple of 2^-2)
+    let scaled: f64 = (x as f64) / 8.0; // Strength-reduced to exact IEEE multiply by 2^-3!
+    print_f64(x as f64);
+    print_f64(scaled);
+    return 0;
+}

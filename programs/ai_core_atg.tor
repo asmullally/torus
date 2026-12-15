@@ -1,0 +1,112 @@
+// ============================================================================
+// ai_core_atg.tor — TORUS v3 Native CPU AI Core (Zen 5 AVX-512 + OpenMP FP32)
+// Exact mathematical mirror of `torus_gpu_kernels.cu` (Blackwell SM 120 GPU):
+//   - GEMM (all 4 transpose modes + accumulate)
+//   - Transformer Forward & Backward: RMSNorm, RoPE, SwiGLU, Online-Softmax
+//     Causal FlashAttention, Embedding, Fused Cross-Entropy
+//   - Stateful AdamW Optimizer & Split-Lattice STE INT4/INT3 Layer Kernels
+// ============================================================================
+
+export fn ai_gemm_f32(
+    a: f32[], b: f32[], c: f32[],
+    m: i32, k: i32, n: i32,
+    trans_a: i32, trans_b: i32, accum: i32
+) -> void {
+    gemm_f32(a, b, c, m, k, n, trans_a, trans_b, accum);
+}
+
+export fn ai_rmsnorm_fwd(
+    x: f32[], g: f32[], y: f32[], inv_rms: f32[],
+    rows: i32, d: i32, eps: f32
+) -> void {
+    rmsnorm_fwd_f32(x, g, y, inv_rms, rows, d, eps);
+}
+
+export fn ai_rmsnorm_bwd(
+    dy: f32[], x: f32[], g: f32[], inv_rms: f32[],
+    dx: f32[], dg: f32[], rows: i32, d: i32
+) -> void {
+    rmsnorm_bwd_f32(dy, x, g, inv_rms, dx, dg, rows, d);
+}
+
+export fn ai_rope_apply(
+    x: f32[], y: f32[],
+    bh: i32, t: i32, dh: i32, base: f32, inverse: i32
+) -> void {
+    rope_apply_f32(x, y, bh, t, dh, base, inverse);
+}
+
+export fn ai_swiglu_fwd(gate: f32[], up: f32[], out: f32[], n: i64) -> void {
+    swiglu_fwd_f32(gate, up, out, n);
+}
+
+export fn ai_swiglu_bwd(
+    dout: f32[], gate: f32[], up: f32[],
+    dgate: f32[], dup: f32[], n: i64
+) -> void {
+    swiglu_bwd_f32(dout, gate, up, dgate, dup, n);
+}
+
+export fn ai_causal_attn_fwd(
+    q: f32[], k: f32[], v: f32[], o: f32[], lse: f32[],
+    bh: i32, t: i32, dh: i32
+) -> void {
+    causal_attn_fwd_f32(q, k, v, o, lse, bh, t, dh);
+}
+
+export fn ai_causal_attn_bwd(
+    do_in: f32[], q: f32[], k: f32[], v: f32[], o: f32[], lse: f32[],
+    dq: f32[], dk: f32[], dv: f32[],
+    bh: i32, t: i32, dh: i32
+) -> void {
+    causal_attn_bwd_f32(do_in, q, k, v, o, lse, dq, dk, dv, bh, t, dh);
+}
+
+export fn ai_transpose_bthd_bhtd(
+    src: f32[], dst: f32[],
+    b: i32, t: i32, h: i32, dh: i32, inverse: i32
+) -> void {
+    transpose_bthd_to_bhtd_f32(src, dst, b, t, h, dh, inverse);
+}
+
+export fn ai_embedding_fwd(w: f32[], ids: i32[], out: f32[], n: i32, d: i32) -> void {
+    embedding_fwd_f32(w, ids, out, n, d);
+}
+
+export fn ai_embedding_bwd(dout: f32[], ids: i32[], dw: f32[], n: i32, d: i32) -> void {
+    embedding_bwd_f32(dout, ids, dw, n, d);
+}
+
+export fn ai_cross_entropy_fwd_bwd(
+    logits: f32[], targets: i32[], dlogits: f32[],
+    n: i32, v: i32
+) -> f32 {
+    return cross_entropy_fwd_bwd_f32(logits, targets, dlogits, n, v);
+}
+
+export fn ai_adamw_step(
+    p: f32[], g: f32[], m: f32[], v: f32[],
+    n: i64, lr: f32, beta1: f32, beta2: f32, eps: f32, wd: f32,
+    step: i32, grad_scale: f32
+) -> void {
+    adamw_step_f32(p, g, m, v, n, lr, beta1, beta2, eps, wd, step, grad_scale);
+}
+
+export fn ai_split_lattice_ste_quant(
+    w: f32[], w_eff: f32[], z_q_scaled: f32[], row_scales: f32[],
+    k_rows: i32[], k_cols: i32[], k_vals: i32[],
+    max_k_nnz: i32, m: i32, n: i32, q_phys: f32, bits: i32, deadzone: f32
+) -> i32 {
+    return split_lattice_ste_quant_f32(
+        w, w_eff, z_q_scaled, row_scales, k_rows, k_cols, k_vals,
+        max_k_nnz, m, n, q_phys, bits, deadzone
+    );
+}
+
+export fn ai_sparse_coo_linear_add(
+    x: f32[], y: f32[],
+    k_rows: i32[], k_cols: i32[], k_vals: i32[],
+    k_nnz: i32, b: i32, m: i32, n: i32, q_phys: f32
+) -> void {
+    sparse_coo_linear_add_f32(x, y, k_rows, k_cols, k_vals, k_nnz, b, m, n, q_phys);
+}

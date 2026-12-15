@@ -1,0 +1,54 @@
+// ============================================================================
+// basis_atg.tor — Fast Geometric Basis Selection (Appendix B, Theorem B.1)
+// Implements O(s * r^2) Isotropic-Logistic Matroid Basis Selection:
+//   Perturb utility t_i by x_i . Z (isotropic logistic Z in R^d) + incremental
+//   QR/Gram-Schmidt Edmonds greedy basis selection.
+// Powers RAG Reranking, ML Training Coresets, and 3D Robotics Sensor Placement!
+// Also exports fair native C Maximal Marginal Relevance (MMR) baseline.
+// ============================================================================
+
+// General d-Dimensional Appendix B Theorem B.1 Basis Selector
+// Returns exact exterior-power log-volume log|det(V_B^T V_B)|^{1/2}.
+export fn basis_select_logistic_matroid(
+    v_rxs: f64[],
+    pts_sxd: f64[],
+    scores_s: f64[],
+    r: i64,
+    s: i64,
+    dim: i64,
+    target_k: i64,
+    spatial_weight: f64,
+    vol_weight: f64,
+    n_draws: i32,
+    seed: i64,
+    best_idx_out: exterior_basis<32>
+) -> f64 {
+    return logistic_basis_select(
+        v_rxs, pts_sxd, scores_s, r, s, dim, target_k,
+        spatial_weight, vol_weight, n_draws, seed, best_idx_out
+    );
+}
+
+// Fair Native C Maximal Marginal Relevance (MMR) Baseline
+export fn basis_select_mmr(
+    v_rxs: f64[],
+    scores_s: f64[],
+    r: i64,
+    s: i64,
+    target_k: i64,
+    lambda_rel: f64,
+    idx_out: i64[]
+) -> f64 {
+    return mmr_select(v_rxs, scores_s, r, s, target_k, lambda_rel, idx_out);
+}
+
+// Exact Exterior-Power Log-Volume Evaluator log|det(V_B^T V_B)|^{1/2}
+export fn basis_eval_logdet(
+    v_rxs: f64[],
+    r: i64,
+    s: i64,
+    idx: i64[],
+    k: i64
+) -> f64 {
+    return basis_logdet(v_rxs, r, s, idx, k);
+}

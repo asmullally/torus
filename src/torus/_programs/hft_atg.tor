@@ -1,0 +1,150 @@
+// ============================================================================
+// hft_atg.tor — Ultra-Low-Latency ATG HFT Engine Rebuilt in TORUS (.tor)
+// Implements:
+//   1. Paradigm 1A: L1-Resident Page-3 + Appendix-A Rolling 3-Venue Toxic-Flow
+//                   Detector (~30 ns/tick!) + Strictly Causal MM Backtest Loop
+//   2. Paradigm 1B: Fixed-Point Two-Error Tick-Lattice Fair-Value Engine
+//   3. Paradigm 2A: Theorem 8.3 Wire-Capacity Frontier & Thm 4.2 Relay Opt
+//   4. Paradigm 2B: Section 17 Chord-and-Detour Fast-Book / Slow-Portfolio Quoter
+//   5. Paradigm 3A: Appendix B Cost-Whitened Scored Exterior-Power Hedger
+//   6. Paradigm 3B: Compiler-Injected @verify(crt) & @verify(rademacher) Shadows
+// ============================================================================
+
+// Paradigm 1A: Strictly causal streaming 3-venue toxic-flow detector!
+// Notice pull_out[t] is strictly causal (uses ONLY ticks <= t - 1).
+export fn hft_run_toxic_stream(
+    coords_3x2: flat<2>[3],
+    ofi_tx3: f64[],
+    n_ticks: i64,
+    window: i32,
+    pull_out: i32[],
+    metrics_out: f64[]
+) -> i64 {
+    let flow: flow_tensor<5, 80> = new_flow_tensor();
+    flow_init(flow, coords_3x2, window, 0.30, 18.0, 0.18);
+
+    let mut pull_next: i32 = 0;
+    let mut total_pulls: i64 = 0;
+
+    for t in 0..n_ticks {
+        pull_out[t] = pull_next;
+        total_pulls += pull_next as i64;
+        let base: i64 = t * 3;
+        pull_next = flow_step(flow, ofi_tx3[base], ofi_tx3[base + 1], ofi_tx3[base + 2]);
+    }
+
+    metrics_out[0] = flow_exact_h_atg(flow);
+    metrics_out[1] = flow_exact_coinfo(flow);
+    metrics_out[2] = delta_2d(coords_3x2, 3);
+
+    free_buf(flow);
+    return total_pulls;
+}
+
+// Paradigm 1B: Fixed-Point Two-Error Tick-Lattice Engine (Y = Z + 2^q K + L)
+// Snaps recovered low-rank fair manifold Z onto exact dyadic 2^-b tick lattice!
+export fn hft_tick_lattice_decompose(
+    y_in: f64[],
+    n_assets: i64,
+    n_windows: i64,
+    rank: i64,
+    b_frac_bits: i32,
+    q_exp: i32,
+    z_fixed_out: f64[],
+    k_int_out: i64[]
+) -> i32 {
+    let op: two_error<3, 2, 4> = new_two_error();
+    let q_used: i32 = two_error_fit(op, y_in, n_assets, n_windows, rank, 10, q_exp, 0.60, 8);
+    two_error_reconstruct_z(op, z_fixed_out);
+
+    let total: i64 = n_assets * n_windows;
+    @simd
+    for i in 0..total {
+        let zf: f64 = dyadic_snap(z_fixed_out[i], b_frac_bits);
+        z_fixed_out[i] = zf;
+        k_int_out[i] = dyadic_wrap_int(y_in[i] - zf, q_used, 0.60);
+    }
+
+    delete_two_error(op);
+    return q_used;
+}
+
+// Paradigm 2A: Theorem 4.2 Convex-Hull Relay Placement & Theorem 8.3 Frontier
+export fn hft_optimize_relay(
+    venue_xy: flat<2>,
+    bit_rates: f64[],
+    m: i64,
+    out_xy: f64[]
+) -> f64 {
+    return relay_optimize_2d(venue_xy, bit_rates, m, out_xy);
+}
+
+export fn hft_thm83_ceiling(w_y: f64, delta_s: f64, budget: f64) -> f64 {
+    return thm83_gamma_max(w_y, delta_s, budget);
+}
+
+// Paradigm 2B: Section 17 Chord-and-Detour Fast-Book / Slow-Portfolio Quoter
+export fn hft_create_quoter(
+    nc: i64, nd: i64, ne: i64, nf: i64, na: i64,
+    sa: i64, sb: i64, kr: i64,
+    pa_blocks: f64[], pb_blocks: f64[],
+    shock_p: f64[], shock_q: f64[]
+) -> phase_circuit<4, 8, 4, 4, 4> {
+    return new_phase_circuit(nc, nd, ne, nf, na, sa, sb, kr, pa_blocks, pb_blocks, shock_p, shock_q);
+}
+
+export fn hft_quote_tick(
+    circ: phase_circuit<4, 8, 4, 4, 4>,
+    state_in: f64[],
+    state_out: f64[],
+    batch: i64
+) -> void {
+    circuit_propagate(circ, state_in, state_out, batch);
+}
+
+export fn hft_free_quoter(circ: phase_circuit<4, 8, 4, 4, 4>) -> void {
+    free_phase_circuit(circ);
+}
+
+// Paradigm 3A: Appendix B Cost-Whitened Scored Exterior-Power Hedger
+export fn hft_select_hedge_matroid(
+    v_rxs: f64[],
+    target_b: f64[],
+    spread_bps: f64[],
+    impact_bps: f64[],
+    idio_vol: f64[],
+    latency_us: f64[],
+    venue_xy: flat<2>,
+    r: i64,
+    s: i64,
+    basket_size: i64,
+    n_draws: i32,
+    seed: i64,
+    idx_out: i64[],
+    weights_out: f64[]
+) -> f64 {
+    return hedge_matroid_select(
+        v_rxs, target_b, spread_bps, impact_bps, idio_vol, latency_us, venue_xy,
+        r, s, basket_size, n_draws, seed, idx_out, weights_out
+    );
+}
+
+// Paradigm 3B: Compiler-Injected Dual Odd-Prime CRT Shadow Verification!
+// `@verify(crt, probes=6)` causes the TORUS compiler to synthesize the exact
+// dual-prime (p1=1000003, p2=1000033) shadow check binding `crt_check_status`!
+@verify(crt, probes=6)
+export fn hft_verify_fixed_matmul(
+    a: i64[], b: i64[], c: i64[],
+    m: i64, d: i64, n: i64
+) -> i32 {
+    return crt_check_status;
+}
+
+// Compiler-Injected Section 8.2 Signed-Rademacher Shadow Verification for Rounded A @ B!
+@verify(rademacher, probes=16, tol=0.0125)
+export fn hft_verify_approx_matmul(
+    a: f64[], b: f64[], c: f64[],
+    m: i64, d: i64, n: i64
+) -> i32 {
+    return shadow_check_status;
+}

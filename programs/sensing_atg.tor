@@ -1,0 +1,99 @@
+// ============================================================================
+// sensing_atg.tor — Phase Unwrapping & Unlimited-Dynamic-Range Sensing (TORUS)
+// Implements Theorems 2.1 & 8.1 Modulo Low-Rank Tensor Unwrapping:
+//   Y_wrapped = (Y - M * K) + L  (M = 2*pi for MRI/InSAR/LiDAR, M = 2^q for Modulo-ADC)
+// plus fair native C baselines (2D DCT-II/III Poisson & Itoh path unwrapper).
+// ============================================================================
+
+const TWO_PI: f64 = 6.283185307179586;
+
+// ATG Modulo Low-Rank Tensor Unwrapper (Theorems 2.1 & 8.1)
+// init_mode: 0 = Poisson warm start, 1 = Fault-safe axis-aware, 2 = Auto best-of-all
+export fn sensing_unwrap_modulo(
+    wrapped: f64[],
+    z_out: f64[],
+    k_out: i64[],
+    m: i64,
+    n: i64,
+    modulus: f64,
+    rank: i64,
+    n_iters: i32,
+    init_mode: i32
+) -> f64 {
+    return unwrap_modulo_2d(wrapped, z_out, k_out, m, n, modulus, rank, n_iters, init_mode);
+}
+
+// Convenience 2*pi MRI / InSAR / LiDAR phase unwrapper
+export fn sensing_unwrap_phase_2pi(
+    wrapped: f64[],
+    z_out: f64[],
+    k_out: i64[],
+    m: i64,
+    n: i64,
+    rank: i64,
+    n_iters: i32,
+    init_mode: i32
+) -> f64 {
+    return unwrap_modulo_2d(wrapped, z_out, k_out, m, n, TWO_PI, rank, n_iters, init_mode);
+}
+
+// Unlimited-Dynamic-Range Modulo-ADC Sensor Recovery (M = 2^q_exp)
+export fn sensing_modulo_adc_recover(
+    wrapped: f64[],
+    z_out: f64[],
+    k_out: i64[],
+    m: i64,
+    n: i64,
+    q_exp: i32,
+    rank: i64,
+    n_iters: i32
+) -> f64 {
+    return modulo_adc_recover(wrapped, z_out, k_out, m, n, q_exp, rank, n_iters);
+}
+
+// Fair Native 2D DCT-II/III Ghiglia-Romero Poisson Unwrapper Baseline
+export fn sensing_poisson_baseline(
+    wrapped: f64[],
+    out: f64[],
+    m: i64,
+    n: i64,
+    modulus: f64
+) -> void {
+    poisson_unwrap_2d(wrapped, out, m, n, modulus);
+}
+
+// Fair Native 2D Path-Following Itoh Unwrapper Baseline
+export fn sensing_itoh_baseline(
+    wrapped: f64[],
+    out: f64[],
+    m: i64,
+    n: i64,
+    modulus: f64
+) -> void {
+    itoh_unwrap_2d(wrapped, out, m, n, modulus);
+}
+
+// OpenMP + SIMD centered RMSE evaluator (ignores unobservable global phase constant)
+export fn sensing_centered_rmse(
+    truth: f64[],
+    pred: f64[],
+    total: i64
+) -> f64 {
+    if total <= 0 {
+        return 0.0;
+    }
+    let mut diff_mean: f64 = 0.0;
+    @parallel(simd)
+    for i in 0..total {
+        diff_mean += (pred[i] - truth[i]);
+    }
+    diff_mean = diff_mean / (total as f64);
+
+    let mut sq: f64 = 0.0;
+    @parallel(simd)
+    for i in 0..total {
+        let e: f64 = (pred[i] - truth[i]) - diff_mean;
+        sq += e * e;
+    }
+    return sqrt(sq / (total as f64));
+}

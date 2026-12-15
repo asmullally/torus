@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "torus-lang"
+version = "3.0.0"
+description = "TORUS v3: Native Compiled Programming Language, Zero-SDK Blackwell GPU Runtime, and AI Training/Inference Engine for Arithmetic Tensor Geometry"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.11"
+dependencies = [
+    "numpy>=1.26",
+]
+
+[project.scripts]
+torusc = "torus.cli:main"
+torus-repl = "torus.repl:main"
+
+[project.urls]
+Homepage = "https://github.com/atg-project/torus"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["torus*"]
+
+[tool.setuptools.package-data]
+torus = ["_runtime/*", "_programs/*.tor"]

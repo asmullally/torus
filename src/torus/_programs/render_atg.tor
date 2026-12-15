@@ -1,0 +1,95 @@
+// ============================================================================
+// render_atg.tor — ATG Rendering Engine Rebuilt in TORUS (.tor)
+// Implements:
+//   1. Paradigm 1: Linear-Space Two-Error HDR PRT RGB Relighting + ACES Tonemap
+//   2. Paradigm 2: Appendix B Isotropic-Logistic Matroid Many-Lights VPL Selector
+//   3. Paradigm 3: Section 17 Chord-and-Detour Multi-Bounce Light Transport
+// ============================================================================
+
+// Fit one RGB channel transport matrix (N_pixels x N_probes) as Two-Error operator
+export fn render_fit_hdr_channel(
+    transport: f64[],
+    n_pixels: i64,
+    n_probes: i64,
+    rank: i64,
+    factor_bits: i32,
+    q_exp_in: i32,
+    n_iters: i32
+) -> two_error<12, 10, 4> {
+    let op: two_error<12, 10, 4> = new_two_error();
+    two_error_fit(op, transport, n_pixels, n_probes, rank, factor_bits, q_exp_in, 0.65, n_iters);
+    return op;
+}
+
+export fn render_free_hdr_channel(op: two_error<12, 10, 4>) -> void {
+    delete_two_error(op);
+}
+
+// Zero-allocation single-pass OpenMP + CSR + AVX-512 linear-space HDR relighting + ACES!
+// Evaluates R, G, B linear radiance, CSR sparse caustics, ACES filmic tonemap, and fast
+// 2-sqrt sRGB gamma in ONE single parallel register-fused pass over all pixels!
+export fn render_relight_rgb_frame(
+    op_r: two_error<12, 10, 4>,
+    op_g: two_error<12, 10, 4>,
+    op_b: two_error<12, 10, 4>,
+    env_r: f64[],
+    env_g: f64[],
+    env_b: f64[],
+    scratch_r: f64[],
+    scratch_g: f64[],
+    scratch_b: f64[],
+    lin_rgb_out: f64[],
+    srgb_out: f64[],
+    n_pixels: i64,
+    exposure: f64
+) -> void {
+    two_error_hdr_relight(
+        op_r, op_g, op_b,
+        env_r, env_g, env_b,
+        lin_rgb_out, srgb_out,
+        n_pixels, exposure
+    );
+}
+
+// Paradigm 2: Appendix B Logistic-Matroid Many-Lights VPL Basis Selector
+// Weber-Fechner relative probe normalization + top-r subspace + M logistic draws + NNLS
+export fn render_select_vpls_matroid(
+    probe_Pxs: f64[],
+    pos_sx3: f64[],
+    n_probes: i64,
+    n_vpls: i64,
+    n_select: i64,
+    spatial_weight: f64,
+    n_draws: i32,
+    seed: i64,
+    idx_out: i64[],
+    weights_out: f64[]
+) -> f64 {
+    return vpl_matroid_select(
+        probe_Pxs, pos_sx3, n_probes, n_vpls, n_select,
+        spatial_weight, n_draws, seed, idx_out, weights_out
+    );
+}
+
+// Paradigm 3: Section 17 Chord-and-Detour Multi-Bounce Light Transport
+export fn render_create_transport_circuit(
+    nc: i64, nd: i64, ne: i64, nf: i64, na: i64,
+    sa: i64, sb: i64, kr: i64,
+    pa_blocks: f64[], pb_blocks: f64[],
+    shock_p: f64[], shock_q: f64[]
+) -> phase_circuit<4, 8, 4, 4, 3> {
+    return new_phase_circuit(nc, nd, ne, nf, na, sa, sb, kr, pa_blocks, pb_blocks, shock_p, shock_q);
+}
+
+export fn render_propagate_transport(
+    circ: phase_circuit<4, 8, 4, 4, 3>,
+    psi_in: f64[],
+    psi_out: f64[],
+    batch: i64
+) -> void {
+    circuit_propagate(circ, psi_in, psi_out, batch);
+}
+
+export fn render_free_transport_circuit(circ: phase_circuit<4, 8, 4, 4, 3>) -> void {
+    free_phase_circuit(circ);
+}

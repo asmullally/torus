@@ -1,0 +1,88 @@
+// ============================================================================
+// storage_atg.tor — Geo-Distributed Erasure Coding & LEO Satellite Mesh (TORUS)
+// Implements Appendix A:
+//   1. Exact Abelian F_p linear code subset projection entropy oracle f(S).
+//   2. Theorem A.1 Closed-Form 3D Gaussian-Cut Bandwidth-Delay Cost H(T_C; x)
+//      and exact spatial gradients on flat<3> datacenter / LEO coordinates.
+//   3. Lemma A.4 Direction-Agnostic Successive-Digit Normal-Graph Decoder
+//      (recovers missing shards along ANY 3D downlink/query direction over F_p;
+//       also powers out-of-sort-order OLAP columnar decoding).
+// ============================================================================
+
+// Exact subset rank entropies f(S) = rank_{F_p}(G_{:, S}) * log2(p) across all 2^m masks
+export fn storage_code_entropies_fp(
+    g_kxm: i64[],
+    k: i64,
+    m: i64,
+    prime_p: i64,
+    f_mask_out: f64[]
+) -> void {
+    abelian_cut_entropies_fp(g_kxm, k, m, prime_p, f_mask_out);
+}
+
+// Theorem A.1 3D Gaussian-Cut Bandwidth-Delay Cost H(T_C; x) over flat<3> coordinates
+export fn storage_gaussian_cut_3d(
+    pts_3d: flat<3>,
+    m: i64,
+    f_mask: f64[],
+    n_dirs: i32,
+    grad_out: f64[]
+) -> f64 {
+    return gaussian_cut_3d_qmc(pts_3d, m, f_mask, n_dirs, grad_out);
+}
+
+// End-to-end 3D geometry + F_p generator code evaluator: returns exact H(T_C; x) in ms * bits!
+export fn storage_eval_code_3d(
+    pts_3d: flat<3>,
+    g_kxm: i64[],
+    k: i64,
+    m: i64,
+    prime_p: i64,
+    n_dirs: i32,
+    grad_out: f64[]
+) -> f64 {
+    if m <= 0 || m > 24 {
+        return -1.0;
+    }
+    let n_masks: i64 = 1 << m;
+    let f_mask: f64[] = alloc_f64(n_masks);
+    abelian_cut_entropies_fp(g_kxm, k, m, prime_p, f_mask);
+    let h_val: f64 = gaussian_cut_3d_qmc(pts_3d, m, f_mask, n_dirs, grad_out);
+    free_buf(f_mask);
+    return h_val;
+}
+
+// Encode k x shard_len message symbols over F_p into m distributed storage shards
+export fn storage_encode_shards_fp(
+    g_kxm: i64[],
+    k: i64,
+    m: i64,
+    prime_p: i64,
+    msg_kxl: i64[],
+    shard_len: i64,
+    shards_out: i64[]
+) -> void {
+    encode_fp(g_kxm, k, m, prime_p, msg_kxl, shard_len, shards_out);
+}
+
+// Lemma A.4 Direction-Agnostic Successive-Digit Normal-Graph Decoder over F_p
+// Returns 0 on exact recovery of all m shards, -1 if surviving nodes have rank < k.
+export fn storage_repair_directional_fp(
+    g_kxm: i64[],
+    k: i64,
+    m: i64,
+    prime_p: i64,
+    pts_3d: flat<3>,
+    dir_3: f64[],
+    alive_mask: i64,
+    shards_in: i64[],
+    shard_len: i64,
+    shards_out: i64[],
+    used_nodes_out: i64[],
+    repair_cost_out: f64[]
+) -> i32 {
+    return successive_digit_repair_fp(
+        g_kxm, k, m, prime_p, pts_3d, dir_3, alive_mask,
+        shards_in, shard_len, shards_out, used_nodes_out, repair_cost_out
+    );
+}

@@ -1,0 +1,124 @@
+// ============================================================================
+// compress_atg.tor — ATG Compression Library Rebuilt in TORUS (.tor)
+// Implements Track 1 (Two-Error Y = Z + 2^q K + L, Fused Linear Matmul,
+// Section 8.2 Signed Permutations, Theorem 2.1 Static Verification) and
+// Track 2 (Appendix A Exact 2D Gaussian-Cut Functional & Convex-Hull Delta).
+// ============================================================================
+
+const DEFAULT_FACTOR_BITS: i32 = 10;
+const DEFAULT_DEADZONE: f64    = 0.65;
+
+// Static compile-time Theorem 2.1 verification contract!
+// Compiler verifies R=12 >= Thm2.1 floor for source_rank=16, b=10, q=4, eps=0.05
+@theorem21(source_rank=16, eps=0.05)
+export fn te_contract_matvec(
+    op: two_error<12, 10, 4>,
+    x: f64[],
+    y_out: f64[]
+) -> void {
+    // Fused linear-space contraction: U @ (V^T @ x) + ldexp(K_sparse @ x, q)
+    two_error_matvec(op, x, y_out);
+}
+
+// End-to-end Track 1 Two-Error Fit + Reconstruction + Linear Matmul Benchmark Kernel
+export fn compress_fit_and_eval(
+    y_in: f64[],
+    m: i64,
+    n: i64,
+    rank: i64,
+    factor_bits: i32,
+    q_exp_in: i32,
+    n_iters: i32,
+    x_probe: f64[],
+    y_recon_out: f64[],
+    z_only_out: f64[],
+    matvec_out: f64[],
+    stats_out: f64[]
+) -> i32 {
+    let op: two_error<12, 10, 4> = new_two_error();
+    let q_used: i32 = two_error_fit(
+        op, y_in, m, n, rank, factor_bits, q_exp_in, DEFAULT_DEADZONE, n_iters
+    );
+
+    two_error_reconstruct(op, y_recon_out);
+    two_error_reconstruct_z(op, z_only_out);
+    two_error_matvec(op, x_probe, matvec_out);
+
+    // Compute relative L2 distortion in multi-core OpenMP + SIMD TORUS loop
+    // (compiler automatically infers `reduction(+:err_sq, ref_sq)`!)
+    let total: i64 = m * n;
+    let mut err_sq: f64 = 0.0;
+    let mut ref_sq: f64 = 0.0;
+    @parallel(simd)
+    for i in 0..total {
+        let d: f64 = y_in[i] - y_recon_out[i];
+        err_sq += d * d;
+        ref_sq += y_in[i] * y_in[i];
+    }
+
+    stats_out[0] = sqrt(err_sq / (ref_sq + 1e-24));
+    stats_out[1] = two_error_k_nnz(op) as f64;
+    stats_out[2] = two_error_modulus(op);
+
+    delete_two_error(op);
+    return q_used;
+}
+
+// Persistent handle lifecycle for zero-overhead repeated linear matmul / relighting
+export fn compress_create_two_error(
+    y_in: f64[],
+    m: i64,
+    n: i64,
+    rank: i64,
+    factor_bits: i32,
+    q_exp_in: i32,
+    deadzone: f64,
+    n_iters: i32
+) -> two_error<12, 10, 4> {
+    let op: two_error<12, 10, 4> = new_two_error();
+    two_error_fit(op, y_in, m, n, rank, factor_bits, q_exp_in, deadzone, n_iters);
+    return op;
+}
+
+export fn compress_destroy_two_error(op: two_error<12, 10, 4>) -> void {
+    delete_two_error(op);
+}
+
+export fn compress_two_error_matmul(
+    op: two_error<12, 10, 4>,
+    rhs: f64[],
+    out: f64[],
+    k_cols: i64
+) -> void {
+    two_error_matmul(op, rhs, out, k_cols);
+}
+
+export fn compress_two_error_nnz(op: two_error<12, 10, 4>) -> i64 {
+    return two_error_k_nnz(op);
+}
+
+// Section 8.2 Multiplication-Free Signed-Permutation Gram Isometry
+export fn compress_signed_perm(
+    src: f64[],
+    dst: f64[],
+    m: i64,
+    n: i64,
+    seed: i64,
+    inverse: i32
+) -> void {
+    signed_perm_apply_2d(src, dst, m, n, seed, inverse);
+}
+
+// Track 2: Exact 2D Convex-Hull Half-Perimeter Delta(S) & Appendix A Gaussian Cut
+export fn compress_delta_2d(pts: flat<2>, m: i64) -> f64 {
+    return delta_2d(pts, m);
+}
+
+export fn compress_gaussian_cut_2d(
+    pts: flat<2>,
+    m: i64,
+    f_mask: f64[],
+    grad_out: f64[]
+) -> f64 {
+    return gaussian_cut_2d_exact(pts, m, f_mask, grad_out);
+}

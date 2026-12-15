@@ -1,0 +1,147 @@
+// ============================================================================
+// llm_atg.tor — Quantized LLM Inference, Outlier Compression & KV-Cache (TORUS)
+// Implements:
+//   1. Low-Rank Two-Error KV-Cache (Y = Z + 2^q K + L) with compile-time
+//      @theorem21 rank-conservation verification and linear-space fused matmul.
+//   2. Full-Rank Two-Error Split-Lattice INT4/INT3 Weight Quantizer & Fused GEMM
+//      (absorbs 100x outliers into CSR 2^q K with ZERO Hadamard overhead).
+//   3. Section 8.2 Multiplication-Free Signed-Permutation Preconditioning vs.
+//      Fair Native QuaRot O(d log d) Fast Walsh-Hadamard Transform (FWHT).
+//   4. Lemma 16.2 Deep Fixed-Point Contraction via Laurent-Polynomial Radix
+//      Truncation & Complex Roots-of-Unity Interpolation.
+// ============================================================================
+
+// Static compile-time Theorem 2.1 guard on low-rank KV-cache operator!
+// Verifies R=16 >= Thm 2.1 impossibility floor for source_rank=24, b=8, q=4, eps=0.05
+@theorem21(source_rank=24, eps=0.05)
+export fn llm_kv_contract_matmul(
+    kv_op: two_error<16, 8, 4>,
+    q_proj: f64[],
+    out: f64[],
+    k_cols: i64
+) -> void {
+    two_error_matmul(kv_op, q_proj, out, k_cols);
+}
+
+// Persistent Two-Error KV-Cache fit/lifecycle (absorbs attention-sink / outlier channels in 2^q K)
+export fn llm_kv_create(
+    kv_in: f64[],
+    seq_len: i64,
+    head_dim: i64,
+    rank: i64,
+    factor_bits: i32,
+    q_exp: i32,
+    deadzone: f64,
+    n_iters: i32
+) -> two_error<16, 8, 4> {
+    let op: two_error<16, 8, 4> = new_two_error();
+    two_error_fit(op, kv_in, seq_len, head_dim, rank, factor_bits, q_exp, deadzone, n_iters);
+    return op;
+}
+
+export fn llm_kv_reconstruct(op: two_error<16, 8, 4>, out: f64[]) -> void {
+    two_error_reconstruct(op, out);
+}
+
+export fn llm_kv_k_nnz(op: two_error<16, 8, 4>) -> i64 {
+    return two_error_k_nnz(op);
+}
+
+export fn llm_kv_destroy(op: two_error<16, 8, 4>) -> void {
+    delete_two_error(op);
+}
+
+// Full-Rank Two-Error Split-Lattice INT4/INT3 Weight Encoding & Fused GEMM
+export fn llm_split_encode(
+    w_in: f64[],
+    z_q_out: f64[],
+    row_scales_out: f64[],
+    k_row_ptr_out: i64[],
+    k_col_idx_out: i64[],
+    k_vals_out: i64[],
+    m: i64,
+    n: i64,
+    bits: i32,
+    deadzone: f64,
+    max_k_nnz: i64
+) -> i64 {
+    return llm_split_lattice_encode(
+        w_in, z_q_out, row_scales_out, k_row_ptr_out, k_col_idx_out, k_vals_out,
+        m, n, bits, deadzone, max_k_nnz
+    );
+}
+
+export fn llm_split_reconstruct(
+    z_q: f64[],
+    row_scales: f64[],
+    k_row_ptr: i64[],
+    k_col_idx: i64[],
+    k_vals: i64[],
+    w_hat_out: f64[],
+    m: i64,
+    n: i64
+) -> void {
+    llm_split_lattice_reconstruct(z_q, row_scales, k_row_ptr, k_col_idx, k_vals, w_hat_out, m, n);
+}
+
+export fn llm_split_matmul(
+    z_q: f64[],
+    row_scales: f64[],
+    k_row_ptr: i64[],
+    k_col_idx: i64[],
+    k_vals: i64[],
+    x_in: f64[],
+    y_out: f64[],
+    m: i64,
+    n: i64,
+    k_cols: i64
+) -> void {
+    llm_split_lattice_matmul(z_q, row_scales, k_row_ptr, k_col_idx, k_vals, x_in, y_out, m, n, k_cols);
+}
+
+// Section 8.2 Multiplication-Free Signed-Permutation Preconditioning (O(d), exact integer isometry)
+export fn llm_sec82_signed_perm(
+    src: f64[],
+    dst: f64[],
+    m: i64,
+    n: i64,
+    seed: i64,
+    inverse: i32
+) -> void {
+    signed_perm_apply_2d(src, dst, m, n, seed, inverse);
+}
+
+// Fair Native QuaRot O(d log d) Fast Walsh-Hadamard Transform & RTN / QuaRot INT4/INT3 Baselines
+export fn llm_quarot_fwht_rows(src: f64[], dst: f64[], m: i64, n: i64) -> void {
+    fwht_2d(src, dst, m, n);
+}
+
+export fn llm_quarot_fwht_both(src: f64[], dst: f64[], m: i64, n: i64) -> void {
+    fwht_both_2d(src, dst, m, n);
+}
+
+export fn llm_baseline_rtn(src: f64[], dst: f64[], m: i64, n: i64, bits: i32, mode: i32) -> void {
+    quant_rtn_2d(src, dst, m, n, bits, mode);
+}
+
+export fn llm_baseline_quarot(src: f64[], dst: f64[], m: i64, n: i64, bits: i32, mode: i32) -> void {
+    quant_quarot_int_2d(src, dst, m, n, bits, mode);
+}
+
+// Lemma 16.2 Exact Laurent-Polynomial Multi-Radix Truncation via Complex Interpolation
+export fn llm_laurent_truncate(
+    u: f64[],
+    v: f64[],
+    m: i64,
+    n: i64,
+    r: i64,
+    frac_bits_s: i32,
+    trunc_bits_b: i32,
+    z_trunc_out: f64[],
+    z_interp_out: f64[],
+    z_full_out: f64[]
+) -> f64 {
+    return laurent_radix_truncate(
+        u, v, m, n, r, frac_bits_s, trunc_bits_b, z_trunc_out, z_interp_out, z_full_out
+    );
+}
