@@ -63,16 +63,18 @@ torusc --shared programs/compress_atg.tor -o libcompress_atg.so
 
 ## Interactive Local GPU REPL (`torus-repl`)
 
-Run real-time Packed-INT4 + CUDA-Graph local code/text completions using checkpoints from the companion **`models`** repository:
+Run real-time Packed-INT4 + CUDA-Graph local code/text completions using checkpoints from **[`asmullally/torus-models`](https://github.com/asmullally/torus-models)**:
 
 ```bash
-TORUS_CHECKPOINT_DIR=/path/to/models/checkpoints torus-repl --model 120m
+TORUS_CHECKPOINT_DIR=/path/to/torus-models/checkpoints torus-repl --model 120m
 # Or one-shot CLI completion with live Python AST check:
-TORUS_CHECKPOINT_DIR=/path/to/models/checkpoints torus-repl --model 43m \
+TORUS_CHECKPOINT_DIR=/path/to/torus-models/checkpoints torus-repl --model 43m \
   --prompt "def flatten_dict(d, prefix=''):" --check-ast
 ```
 
 Interactive commands: `/mode packed_int4|fp32`, `/kv compress [rank]`, `/keep on|off`, `/ast`, `/bench`, `/temp <f>`, `/rep <f>`, `/stats`, `/reset`, `/paste`.
+
+**Companion Repositories:** [`python-atg`](https://github.com/asmullally/python-atg) · [`torus-models`](https://github.com/asmullally/torus-models) · [`atg-paper`](https://github.com/asmullally/atg-paper)
 
 ---
 

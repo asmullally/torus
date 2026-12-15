@@ -18,7 +18,8 @@ torusc = "torus.cli:main"
 torus-repl = "torus.repl:main"
 
 [project.urls]
-Homepage = "https://github.com/atg-project/torus"
+Homepage = "https://github.com/asmullally/torus"
+Repository = "https://github.com/asmullally/torus"
 
 [tool.setuptools.packages.find]
 where = ["src"]
