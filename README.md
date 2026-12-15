@@ -96,4 +96,4 @@ Interactive commands: `/mode packed_int4|fp32`, `/kv compress [rank]`, `/keep on
 
 ## License
 
-MIT License. See [LICENSE](LICENSE).
+GNU Affero General Public License v3.0 or later (`AGPL-3.0-or-later`). See [LICENSE](LICENSE).

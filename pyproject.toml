@@ -7,7 +7,7 @@ name = "torus-lang"
 version = "3.0.0"
 description = "TORUS v3: Native Compiled Programming Language, Zero-SDK Blackwell GPU Runtime, and AI Training/Inference Engine for Arithmetic Tensor Geometry"
 readme = "README.md"
-license = "MIT"
+license = "AGPL-3.0-or-later"
 requires-python = ">=3.11"
 dependencies = [
     "numpy>=1.26",
