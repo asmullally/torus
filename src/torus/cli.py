@@ -49,6 +49,8 @@ def main(argv: list[str] | None = None) -> int:
             print(f"OK: {args.source}")
             for line in rep.theorem21_checks:
                 print(f"  [Theorem 2.1] {line}")
+            for line in rep.warnings:
+                print(f"  [Warning]     {line}")
             for line in rep.verified_functions:
                 print(f"  [Verify]      {line}")
             print(

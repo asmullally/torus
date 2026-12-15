@@ -4,13 +4,21 @@ Performs:
 1. Full static type checking of scalars, typed slices, structs, and all 6 ATG types:
      dyadic<B, Q>, two_error<R, B, Q>, flat<D>[M], flow_tensor<B, W>,
      phase_circuit<C, D, E, F, Aux>, exterior_basis<R>.
-2. Compile-Time Theorem 2.1 Verification:
+2. Compile-Time Theorem 2.1 Verification & Advisory Rank Budgets:
    - Enforces dyadic bit-width invariants (B >= 0, Q >= 1, B + Q <= 52).
-   - Evaluates `@theorem21(source_rank=r, eps=e)` decorators statically at compile
-     time: if a `two_error<R, B, Q>` parameter or return type declares rank R below
-     Theorem 2.1's exact impossibility floor
-       R_min = (1 - eps^2) * r * (Q - log2(1 + eps / sqrt(1 - eps^2))) / (Q + B),
-     compilation FAILS with a precise mathematical diagnostic!
+   - Evaluates `@theorem21(source_rank=r, eps=e, shared_index=true)` statically at
+     compile time. Per Theorem 2.1 of *Arithmetic Tensor Geometry* (p. 6), the
+     rank lower bound
+       R_min = (1 - eps^2) * r * (Q - log2(1 + eps / sqrt(1 - eps^2))) / (Q + B)
+     holds STRICTLY when the target tensor Y is a product of shared indices
+     (Y = ⊗ D_{I_v}(d_v)) whose flattening has cut rank r, with Z in 2^-B Z
+     entrywise, G in 2^Q Z entrywise, and ||E||_F <= eps * ||Y||_F. Because this
+     bound does NOT hold for arbitrary matrices (e.g. Y = diag(1, 2) =
+     diag(1, 0) + 2 * diag(0, 1) has r=2, B=0, Q=1, eps=0 yet rank(Z)=1), the
+     caller must explicitly attest `shared_index=true` for a hard compile error.
+   - For general/arbitrary matrices, use `@rank_budget(source_rank=r, eps=e)`,
+     which evaluates the same formula purely as an advisory heuristic warning
+     without rejecting compilation.
 3. Compile-Time `@verify(crt, probes=K)` and `@verify(rademacher, probes=K)` contract
    validation on matrix-contraction kernels.
 """
@@ -58,7 +66,17 @@ from torus.ast_nodes import (
 
 
 def theorem_2_1_min_rank(source_rank: float, q: int, b: int, eps: float) -> float:
-    """Theorem 2.1 exact single-cut rank lower bound (Paper p. 6)."""
+    """Theorem 2.1 single-cut rank lower bound (*Arithmetic Tensor Geometry*, p. 6).
+
+    Applies strictly when Y is a *product of shared indices* (Y = ⊗ D_{I_v}(d_v))
+    with flattening cut rank ``source_rank = r``, decomposed as Y = Z + G + E with
+    Z in 2^-b Z entrywise, G in 2^q Z entrywise, and ||E||_F <= eps ||Y||_F
+    (integers b >= 0, q >= 1, and 0 <= eps < 1).
+
+    Does NOT apply to arbitrary matrices. Counterexample:
+        Y = diag(1, 2) = diag(1, 0) + 2 * diag(0, 1)
+    satisfies r = 2, b = 0, q = 1, eps = 0, yet rank(Z) = 1 < 2.
+    """
     if not (0.0 <= eps < 1.0) or q < 1 or b < 0:
         return 0.0
     num = float(q) - math.log2(1.0 + eps / math.sqrt(1.0 - eps * eps))
@@ -313,6 +331,17 @@ class TypeChecker:
     def _check_fn_decorators(self, fn: FnDecl) -> None:
         for dec in fn.decorators:
             if dec.name == "theorem21":
+                shared_raw = dec.kwargs.get("shared_index", "false")
+                is_shared = str(shared_raw).strip().strip('"').strip("'").lower() in ("true", "1")
+                if not is_shared:
+                    raise TorusError(
+                        "@theorem21 applies strictly to products of shared indices "
+                        "(Y = ⊗ D_I(d), ATG p. 6), not arbitrary matrices "
+                        "(e.g. diag(1,2) = diag(1,0) + 2*diag(0,1) has r=2, b=0, q=1, eps=0 yet rank(Z)=1). "
+                        "Pass shared_index=true to explicitly assert that precondition, "
+                        "or use advisory @rank_budget(source_rank=..., eps=...) for arbitrary matrices.",
+                        dec.span,
+                    )
                 src_r = float(dec.kwargs.get("source_rank", dec.kwargs.get("r", 0)))
                 eps = float(dec.kwargs.get("eps", 0.05))
                 if src_r <= 0.0 or not (0.0 <= eps < 1.0):
@@ -320,7 +349,6 @@ class TypeChecker:
                         "@theorem21 requires source_rank > 0 and 0 <= eps < 1",
                         dec.span,
                     )
-                # Inspect every two_error<R, B, Q> type in fn's parameters AND return type!
                 found_te = False
                 checks: list[tuple[str, TypeSpec]] = [(p.name, p.type_spec) for p in fn.params]
                 if fn.return_type.name == "two_error":
@@ -333,16 +361,51 @@ class TypeChecker:
                         if float(r_target) + 1e-9 < r_min:
                             raise TorusError(
                                 f"Theorem 2.1 Rank-Conservation Violation on '{label}: {ts}' "
-                                f"in '{fn.name}': declared rank R={r_target} < lower bound {r_min:.2f} "
+                                f"in '{fn.name}' (assuming shared_index=true): declared rank R={r_target} "
+                                f"< lower bound {r_min:.2f} "
                                 f"(for source_rank={src_r:g}, b={b}, q={q}, eps={eps})!",
                                 dec.span,
                             )
                         self.report.theorem21_checks.append(
-                            f"{fn.name}.{label}: R={r_target} >= Thm2.1 floor {r_min:.2f} (OK)"
+                            f"{fn.name}.{label}: R={r_target} >= Thm2.1 floor {r_min:.2f} "
+                            f"(OK, assuming shared_index=true)"
                         )
                 if not found_te:
                     raise TorusError(
                         f"@theorem21 on '{fn.name}' requires at least one two_error<R,B,Q> parameter or return type",
+                        dec.span,
+                    )
+
+            elif dec.name == "rank_budget":
+                src_r = float(dec.kwargs.get("source_rank", dec.kwargs.get("r", 0)))
+                eps = float(dec.kwargs.get("eps", 0.05))
+                if src_r <= 0.0 or not (0.0 <= eps < 1.0):
+                    raise TorusError(
+                        "@rank_budget requires source_rank > 0 and 0 <= eps < 1",
+                        dec.span,
+                    )
+                found_te = False
+                checks = [(p.name, p.type_spec) for p in fn.params]
+                if fn.return_type.name == "two_error":
+                    checks.append(("return", fn.return_type))
+                for label, ts in checks:
+                    if ts.name == "two_error":
+                        found_te = True
+                        r_target, b, q = ts.params
+                        r_ref = theorem_2_1_min_rank(src_r, q=q, b=b, eps=eps)
+                        if float(r_target) + 1e-9 < r_ref:
+                            self.report.warnings.append(
+                                f"{fn.name}.{label}: advisory @rank_budget note — R={r_target} is below "
+                                f"the shared-index reference {r_ref:.2f} (source_rank={src_r:g}, b={b}, q={q}, eps={eps}); "
+                                f"allowed because Theorem 2.1 does not bound arbitrary matrices."
+                            )
+                        else:
+                            self.report.theorem21_checks.append(
+                                f"{fn.name}.{label}: R={r_target} >= advisory ref {r_ref:.2f} (OK, heuristic)"
+                            )
+                if not found_te:
+                    raise TorusError(
+                        f"@rank_budget on '{fn.name}' requires at least one two_error<R,B,Q> parameter or return type",
                         dec.span,
                     )
 

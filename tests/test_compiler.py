@@ -18,9 +18,22 @@ PROGRAMS_DIR = Path(__file__).resolve().parents[1] / "programs"
 
 class TestTorusCompiler(unittest.TestCase):
     def test_theorem_2_1_compile_time_rejection_and_acceptance(self) -> None:
-        """Compiler MUST statically reject a two_error<R,B,Q> whose rank violates Theorem 2.1!"""
-        bad_src = """
+        """@theorem21 enforces the rank floor strictly when shared_index=true is attested,
+        while @rank_budget emits an advisory warning for arbitrary matrices (e.g. diag(1,2))."""
+        # 1. Missing shared_index=true precondition must be rejected with clear diagnostic.
+        missing_precond = """
         @theorem21(source_rank=32, eps=0.05)
+        export fn unguarded(op: two_error<24, 2, 4>, x: f64[], y: f64[]) -> void {
+            two_error_matvec(op, x, y);
+        }
+        """
+        with self.assertRaises(TorusError) as ctx_pre:
+            check_program(parse_source(missing_precond))
+        self.assertIn("shared_index=true", str(ctx_pre.exception))
+
+        # 2. Under shared_index=true, rank 4 < floor (~20.89) MUST fail!
+        bad_src = """
+        @theorem21(source_rank=32, eps=0.05, shared_index=true)
         export fn bad_kernel(op: two_error<4, 2, 4>, x: f64[], y: f64[]) -> void {
             two_error_matvec(op, x, y);
         }
@@ -29,9 +42,9 @@ class TestTorusCompiler(unittest.TestCase):
             check_program(parse_source(bad_src))
         self.assertIn("Theorem 2.1 Rank-Conservation Violation", str(ctx.exception))
 
-        # Rank 24 >= floor (~20.89) must pass!
+        # 3. Under shared_index=true, rank 24 >= floor (~20.89) must pass!
         good_src = """
-        @theorem21(source_rank=32, eps=0.05)
+        @theorem21(source_rank=32, eps=0.05, shared_index=true)
         export fn good_kernel(op: two_error<24, 2, 4>, x: f64[], y: f64[]) -> void {
             two_error_matvec(op, x, y);
         }
@@ -39,6 +52,26 @@ class TestTorusCompiler(unittest.TestCase):
         rep = check_program(parse_source(good_src))
         self.assertEqual(len(rep.theorem21_checks), 1)
         self.assertIn("OK", rep.theorem21_checks[0])
+
+        # 4. Arbitrary-matrix counterexample: Y = diag(1, 2) = diag(1, 0) + 2*diag(0, 1)
+        #    has r=2, b=0, q=1, eps=0, yet rank(Z)=1 < 2 and exact zero error.
+        #    @rank_budget MUST accept it with an advisory warning.
+        y = np.diag([1.0, 2.0])
+        z = np.diag([1.0, 0.0])
+        k = np.diag([0.0, 1.0])
+        self.assertEqual(int(np.linalg.matrix_rank(y)), 2)
+        self.assertEqual(int(np.linalg.matrix_rank(z)), 1)
+        self.assertEqual(float(np.linalg.norm(y - (z + 2.0 * k))), 0.0)
+
+        ce_src = """
+        @rank_budget(source_rank=2, eps=0.0)
+        export fn diag_counterexample(op: two_error<1, 0, 1>, x: f64[], out: f64[]) -> void {
+            two_error_matvec(op, x, out);
+        }
+        """
+        rep_ce = check_program(parse_source(ce_src))
+        self.assertEqual(len(rep_ce.warnings), 1)
+        self.assertIn("advisory @rank_budget", rep_ce.warnings[0])
 
     def test_dyadic_bit_width_static_safety(self) -> None:
         """dyadic<B, Q> with B + Q > 52 must fail compile-time safety check."""

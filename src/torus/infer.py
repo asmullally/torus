@@ -3,12 +3,15 @@
 Turns Split-Lattice INT4 (`Y = Z_int4 + 2^q K + L`) and `TwoErrorKVCache` from
 training/compression algorithms into a true memory-compressed, zero-allocation
 Blackwell stateful autoregressive decode engine:
-  - `mode="fp32"`        : FP32 weights + coalesced warp GEMV + stateful VRAM KV-cache
-  - `mode="packed_int4"` : True 4-bit nibble-packed `uint8` weights (2 weights/byte, 8x smaller)
+  - `mode="fp32"`        : FP32 weights + coalesced warp GEMV + stateful FP32 VRAM KV-cache
+  - `mode="packed_int4"` : True 4-bit nibble-packed `uint8` transformer block weights (2 weights/byte)
                            + per-row FP32 scales + fused CSR `2^q K` sparse outlier dot-product
-                           in a SINGLE zero-atomic Blackwell warp kernel (`~7.3x` smaller VRAM!)
+                           in a single zero-atomic warp kernel (embeddings, LM head, norms, and
+                           KV-cache remain FP32; see `memory_breakdown()` for full accounting)
   - Stateful incremental 8-warp Split-KV Flash-Decoding (`gpu_kv_decode_attn`)
-  - Optional live streaming `TwoErrorKVCache` compression of accumulated KV prefixes!
+  - Optional `compress_kv_prefix()`: *simulated* causal distortion evaluation (compresses and
+    reconstructs accumulated prefixes back into full-size FP32 KV-cache buffers; does NOT
+    reduce live VRAM footprint yet — a VRAM-resident factored KV kernel is planned).
 """
 
 from __future__ import annotations
@@ -295,7 +298,7 @@ class TorusInferenceEngine:
         self._c_ctx: ctypes.c_void_p | None = None
         self.using_cuda_graph: bool = False
 
-        # Embeddings & LM head stay FP32 (standard in quantized LLMs; tiny ~4-12 MB footprint)
+        # Embeddings & LM head stay FP32 (e.g. 2 MiB on 7M, 8 MiB on 43M, 24 MiB on 120M)
         self.tok_emb = model.tok_emb.numpy().astype(np.float32, copy=True)
         self.tok_emb_gpu = gpu.from_numpy(self.tok_emb, np.float32)
         self.norm_f_w = gpu.from_numpy(model.norm_f.weight.numpy(), np.float32)
@@ -434,7 +437,37 @@ class TorusInferenceEngine:
 
     @property
     def transformer_weight_mb(self) -> float:
+        """MiB of transformer block linear projections + layer norms only.
+
+        Note: returns binary MiB (bytes / 2**20) and intentionally excludes FP32
+        token embeddings, final RMSNorm, LM head, KV-cache, scratch buffers, and
+        CUDA driver context overhead. Use `memory_breakdown()` for full totals.
+        """
         return sum(lay.weight_bytes for lay in self.layers) / (1024.0 * 1024.0)
+
+    @property
+    def total_weight_mib(self) -> float:
+        """Total MiB of all model weight tensors on GPU (blocks + norms + FP32 embed + LM head)."""
+        nonblock = self.tok_emb_gpu.nbytes + self.norm_f_w.nbytes + self.lm_head_w.nbytes
+        return (sum(lay.weight_bytes for lay in self.layers) + nonblock) / (1024.0 * 1024.0)
+
+    @property
+    def kv_cache_mib(self) -> float:
+        """Total MiB allocated for the dense FP32 KV-cache at `max_seq_len`."""
+        return sum(lay.k_cache.nbytes + lay.v_cache.nbytes for lay in self.layers) / (1024.0 * 1024.0)
+
+    def memory_breakdown(self) -> dict[str, float]:
+        """Explicit GPU tensor allocation breakdown in MiB (excludes CUDA driver context)."""
+        block = self.transformer_weight_mb
+        embed_head = (self.tok_emb_gpu.nbytes + self.norm_f_w.nbytes + self.lm_head_w.nbytes) / (1024.0 * 1024.0)
+        kv = self.kv_cache_mib
+        return {
+            "transformer_block_weights_mib": round(block, 3),
+            "fp32_embed_and_lm_head_mib": round(embed_head, 3),
+            "total_model_weights_mib": round(block + embed_head, 3),
+            "fp32_kv_cache_mib": round(kv, 3),
+            "total_weights_plus_kv_mib": round(block + embed_head + kv, 3),
+        }
 
     @property
     def total_k_nnz(self) -> int:
@@ -570,7 +603,14 @@ class TorusInferenceEngine:
         return self._logits.to_numpy()
 
     def compress_kv_prefix(self, rank: int = 40, factor_bits: int = 8, deadzone: float = 0.85) -> dict[str, float]:
-        """Compress the live VRAM KV-cache prefix `0..cur_pos` in-place via `TwoErrorKVCache`!"""
+        """Simulate causal `TwoErrorKVCache` compression on prefix `0..cur_pos`.
+
+        IMPORTANT: This routine downloads `0..cur_pos`, computes the theoretical
+        compressed bitrate and distortion on CPU via `compress_and_reconstruct()`,
+        and writes the *reconstructed* FP32 prefix back into the existing full-size
+        GPU `k_cache` / `v_cache` buffers. It does **not** reduce allocated GPU VRAM
+        yet; it measures causal compression quality and theoretical bitrate only.
+        """
         T_cur = self.cur_pos
         if T_cur < 8:
             return {"bpw": 32.0, "comp_x": 1.0, "avg_k_nnz": 0.0}

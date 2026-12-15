@@ -8,9 +8,9 @@
 const DEFAULT_FACTOR_BITS: i32 = 10;
 const DEFAULT_DEADZONE: f64    = 0.65;
 
-// Static compile-time Theorem 2.1 verification contract!
-// Compiler verifies R=12 >= Thm2.1 floor for source_rank=16, b=10, q=4, eps=0.05
-@theorem21(source_rank=16, eps=0.05)
+// Advisory rank-budget heuristic for general matrices (Theorem 2.1 applies strictly
+// to products of shared indices, not arbitrary matrices).
+@rank_budget(source_rank=16, eps=0.05)
 export fn te_contract_matvec(
     op: two_error<12, 10, 4>,
     x: f64[],

@@ -1,8 +1,8 @@
 // ============================================================================
 // llm_atg.tor — Quantized LLM Inference, Outlier Compression & KV-Cache (TORUS)
 // Implements:
-//   1. Low-Rank Two-Error KV-Cache (Y = Z + 2^q K + L) with compile-time
-//      @theorem21 rank-conservation verification and linear-space fused matmul.
+//   1. Low-Rank Two-Error KV-Cache (Y = Z + 2^q K + L) with advisory @rank_budget
+//      heuristic check and linear-space fused matmul.
 //   2. Full-Rank Two-Error Split-Lattice INT4/INT3 Weight Quantizer & Fused GEMM
 //      (absorbs 100x outliers into CSR 2^q K with ZERO Hadamard overhead).
 //   3. Section 8.2 Multiplication-Free Signed-Permutation Preconditioning vs.
@@ -11,9 +11,9 @@
 //      Truncation & Complex Roots-of-Unity Interpolation.
 // ============================================================================
 
-// Static compile-time Theorem 2.1 guard on low-rank KV-cache operator!
-// Verifies R=16 >= Thm 2.1 impossibility floor for source_rank=24, b=8, q=4, eps=0.05
-@theorem21(source_rank=24, eps=0.05)
+// Advisory rank-budget check for general KV-cache matrices (Theorem 2.1 applies
+// strictly to products of shared indices, not arbitrary KV-cache tensors).
+@rank_budget(source_rank=24, eps=0.05)
 export fn llm_kv_contract_matmul(
     kv_op: two_error<16, 8, 4>,
     q_proj: f64[],

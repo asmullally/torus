@@ -253,9 +253,10 @@ class TestNewDomainsTorus(unittest.TestCase):
         finally:
             self.llm_lib.llm_kv_destroy(op)
 
-        # (B) Compile-time @theorem21 check rejects impossible rank R=4 for source_rank=24, b=8, q=4!
+        # (B) Compile-time @theorem21 check rejects impossible rank R=4 for a shared-index tensor
+        #     with source_rank=24, b=8, q=4 (requires explicit shared_index=true precondition).
         bad_src = """
-@theorem21(source_rank=24, eps=0.05)
+@theorem21(source_rank=24, eps=0.05, shared_index=true)
 export fn bad_kv(op: two_error<4, 8, 4>, x: f64[], out: f64[], k: i64) -> void {
     two_error_matmul(op, x, out, k);
 }
