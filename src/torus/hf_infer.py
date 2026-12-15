@@ -41,6 +41,26 @@ _HF_DECODE_LIB: ctypes.CDLL | None = None
 _QUANT_LIB: ctypes.CDLL | None = None
 _QUANT_LIB_TRIED: bool = False
 _MSE_SHRINKS = np.array([1.00, 0.92, 0.84, 0.76, 0.66, 0.56], dtype=np.float32)
+_VALID_EMBED_MODES = ("bf16", "q8_0", "q6_0", "grouped_int4", "grouped_int4_asym")
+_PROJ_NAMES = ("q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj")
+_PROJ_ALIASES = {
+    "q": "q_proj", "k": "k_proj", "v": "v_proj", "o": "o_proj",
+    "gate": "gate_proj", "up": "up_proj", "down": "down_proj",
+    **{n: n for n in _PROJ_NAMES},
+}
+
+
+def normalize_proj_map(raw: dict[str, int] | dict[str, float] | None, name: str) -> dict[str, float]:
+    """Canonicalize projection keys (`q`/`q_proj`, ..., `down`/`down_proj`)."""
+    if not raw:
+        return {}
+    out: dict[str, float] = {}
+    for k, v in raw.items():
+        ck = _PROJ_ALIASES.get(k.strip())
+        if ck is None:
+            raise ValueError(f"Unknown projection key {k!r} in {name}; expected one of {sorted(_PROJ_ALIASES)}")
+        out[ck] = v
+    return out
 
 
 class _CHfWeightDesc(ctypes.Structure):
@@ -705,7 +725,11 @@ class HfInferenceEngine:
         mse_clip: bool = False,
         hess_npz: str | Path | None = None,
         embed_mode: str = "bf16",
+        head_mode: str | None = None,
         quantize_lm_head: bool = False,
+        group_size_map: dict[str, int] | None = None,
+        outlier_pct_map: dict[str, float] | None = None,
+        bits_map: dict[str, int] | None = None,
         num_kv_splits: int = 32,
         use_cuda_graph: bool = True,
         gpu: TorusGpuBackend | None = None,
@@ -714,8 +738,27 @@ class HfInferenceEngine:
             raise ValueError(f"Unsupported mode: {mode}")
         if quantize_lm_head and embed_mode == "bf16":
             embed_mode = "grouped_int4"
-        if embed_mode not in ("bf16", "q8_0", "q6_0", "grouped_int4", "grouped_int4_asym"):
+        if embed_mode not in _VALID_EMBED_MODES:
             raise ValueError(f"Unsupported embed_mode: {embed_mode}")
+        eff_head_mode = embed_mode if head_mode is None else head_mode
+        if eff_head_mode not in _VALID_EMBED_MODES:
+            raise ValueError(f"Unsupported head_mode: {eff_head_mode}")
+        gs_map = {k: int(v) for k, v in normalize_proj_map(group_size_map, "group_size_map").items()}
+        k_map = {k: float(v) for k, v in normalize_proj_map(outlier_pct_map, "outlier_pct_map").items()}
+        b_map = {k: int(v) for k, v in normalize_proj_map(bits_map, "bits_map").items()}
+        if b_map and not mode.startswith("sl_v2_"):
+            raise ValueError("bits_map is only supported for sl_v2_int{2,3,4} modes")
+        if k_map and any(v != 0.0 for v in k_map.values()) and not mode.startswith("sl_v2_"):
+            raise ValueError("outlier_pct_map is only supported for sl_v2_int{2,3,4} modes")
+        if gs_map.get("gate_proj", int(group_size)) != gs_map.get("up_proj", int(group_size)):
+            raise ValueError("gate_proj and up_proj must share the same group_size for fused SwiGLU decode")
+        default_bits = int(mode[-1]) if mode.startswith("sl_v2_") else 0
+        if b_map:
+            for pk, bv in b_map.items():
+                if bv not in (2, 3, 4):
+                    raise ValueError(f"Unsupported bit-width {bv} for {pk}; expected 2, 3, or 4")
+            if b_map.get("gate_proj", default_bits) != b_map.get("up_proj", default_bits):
+                raise ValueError("gate_proj and up_proj must share the same bit-width for fused SwiGLU decode")
         self.gpu = gpu if gpu is not None else get_gpu()
         if self.gpu is None:
             raise RuntimeError("No NVIDIA GPU available for HfInferenceEngine")
@@ -728,13 +771,17 @@ class HfInferenceEngine:
         self.cfg = HfModelConfig.from_dir(self.model_dir)
         self.mode = mode
         self.embed_mode = embed_mode
+        self.head_mode = eff_head_mode
         self.max_seq_len = int(max_seq_len)
         self.prefill_chunk = int(min(prefill_chunk, max_seq_len))
         self.lm_chunk = int(min(lm_chunk, self.prefill_chunk))
         self.group_size = int(group_size)
+        self.group_size_map = gs_map
         self.asymmetric = bool(asymmetric)
         self.deadzone = float(deadzone)
         self.outlier_pct = float(outlier_pct)
+        self.outlier_pct_map = k_map
+        self.bits_map = b_map
         self.mse_clip = bool(mse_clip)
         self.hess_map: dict[str, np.ndarray] = {}
         if hess_npz is not None:
@@ -742,7 +789,7 @@ class HfInferenceEngine:
                 for k in hz_f.files:
                     if k.endswith(".h2"):
                         self.hess_map[k] = np.ascontiguousarray(hz_f[k], dtype=np.float32)
-        self.quantize_lm_head = bool(embed_mode != "bf16")
+        self.quantize_lm_head = bool(eff_head_mode != "bf16")
         self.num_kv_splits = int(max(1, min(64, num_kv_splits)))
         self.lm_v_tile = 16384
         self.cur_pos = 0
@@ -758,16 +805,20 @@ class HfInferenceEngine:
         self.block_params = 0
         self.embed_tied_with_head = False
 
-        def _load_linear(reader: SafetensorsReader, w_name: str, b_name: str | None, force_bf16: bool = False, h2_key: str | None = None, is_accum: bool = False) -> HfLinear:
+        def _load_linear(reader: SafetensorsReader, w_name: str, b_name: str | None, force_bf16: bool = False, h2_key: str | None = None, is_accum: bool = False, proj: str = "") -> HfLinear:
             info = reader.tensors[w_name]
             M, K = info.shape
             bias_buf = g.from_numpy(reader.get_f32(b_name), np.float32) if (b_name and b_name in reader) else None
             use_mode = "bf16" if force_bf16 else mode
+            if use_mode.startswith("sl_v2_") and proj in self.bits_map:
+                use_mode = f"sl_v2_int{self.bits_map[proj]}"
             if use_mode == "bf16":
                 wb = g.from_numpy(reader.get_raw_bf16(w_name), np.uint16)
                 return HfLinear(wb, bias_buf, M, K, 0)
             wf = reader.get_f32(w_name)
             h2 = self.hess_map.get(h2_key) if h2_key is not None else None
+            p_gs = self.group_size_map.get(proj, self.group_size)
+            p_k = self.outlier_pct_map.get(proj, self.outlier_pct)
             if use_mode == "rtn_row_int4":
                 pw = pack_split_lattice_int4(wf, g, deadzone=1e9)
                 return HfLinear(pw, bias_buf, M, K, 1)
@@ -775,14 +826,14 @@ class HfInferenceEngine:
                 pw = pack_split_lattice_int4(wf, g, deadzone=deadzone)
                 return HfLinear(pw, bias_buf, M, K, 1)
             if use_mode == "grouped_int4":
-                gw = pack_grouped_int4(wf, g, group_size=group_size, asymmetric=asymmetric, h2=h2, mse_clip=mse_clip)
+                gw = pack_grouped_int4(wf, g, group_size=p_gs, asymmetric=asymmetric, h2=h2, mse_clip=mse_clip)
                 return HfLinear(gw, bias_buf, M, K, 2)
             bits = int(use_mode[-1])
             # accum=1 (o_proj, down_proj) runs hot tiles in the SAME grid (zero extra kernel launch!);
             # accum=0 / SwiGLU only offloads extreme stragglers (> 1024) to avoid 3us launch overhead.
-            ht = max(192, min(1024, int(round(outlier_pct * K * 1.8)))) if is_accum else max(1024, min(2048, int(round(outlier_pct * K * 4.0))))
+            ht = max(192, min(1024, int(round(p_k * K * 1.8)))) if is_accum else max(1024, min(2048, int(round(p_k * K * 4.0))))
             sv = pack_split_lattice_v2(
-                wf, g, bits=bits, group_size=group_size, outlier_pct=outlier_pct,
+                wf, g, bits=bits, group_size=p_gs, outlier_pct=p_k,
                 asymmetric=(asymmetric and bits == 2), h2=h2, mse_clip=(mse_clip or True),
                 hot_thresh=ht,
             )
@@ -808,21 +859,23 @@ class HfInferenceEngine:
             self.norm_f_w = g.from_numpy(reader.get_f32("model.norm.weight"), np.float32)
             has_sep_head = "lm_head.weight" in reader and not c.tie_word_embeddings
             if has_sep_head:
-                self.lm_head = _load_embed_or_head(reader, "lm_head.weight", embed_mode)
+                self.lm_head = _load_embed_or_head(reader, "lm_head.weight", self.head_mode)
             else:
+                if head_mode is not None and head_mode != embed_mode:
+                    raise ValueError(f"head_mode={head_mode!r} cannot differ from embed_mode={embed_mode!r} on a tied-embedding model")
                 self.lm_head = self.tok_emb
                 self.embed_tied_with_head = True
 
             self.layers: list[_HfLayer] = []
             for i in range(c.n_layers):
                 p = f"model.layers.{i}"
-                wq = _load_linear(reader, f"{p}.self_attn.q_proj.weight", f"{p}.self_attn.q_proj.bias", h2_key=f"L{i}.qkv.h2")
-                wk = _load_linear(reader, f"{p}.self_attn.k_proj.weight", f"{p}.self_attn.k_proj.bias", h2_key=f"L{i}.qkv.h2")
-                wv = _load_linear(reader, f"{p}.self_attn.v_proj.weight", f"{p}.self_attn.v_proj.bias", h2_key=f"L{i}.qkv.h2")
-                wo = _load_linear(reader, f"{p}.self_attn.o_proj.weight", f"{p}.self_attn.o_proj.bias", h2_key=f"L{i}.o.h2", is_accum=True)
-                wg = _load_linear(reader, f"{p}.mlp.gate_proj.weight", None, h2_key=f"L{i}.gateup.h2")
-                wu = _load_linear(reader, f"{p}.mlp.up_proj.weight", None, h2_key=f"L{i}.gateup.h2")
-                wd = _load_linear(reader, f"{p}.mlp.down_proj.weight", None, h2_key=f"L{i}.down.h2", is_accum=True)
+                wq = _load_linear(reader, f"{p}.self_attn.q_proj.weight", f"{p}.self_attn.q_proj.bias", h2_key=f"L{i}.qkv.h2", proj="q_proj")
+                wk = _load_linear(reader, f"{p}.self_attn.k_proj.weight", f"{p}.self_attn.k_proj.bias", h2_key=f"L{i}.qkv.h2", proj="k_proj")
+                wv = _load_linear(reader, f"{p}.self_attn.v_proj.weight", f"{p}.self_attn.v_proj.bias", h2_key=f"L{i}.qkv.h2", proj="v_proj")
+                wo = _load_linear(reader, f"{p}.self_attn.o_proj.weight", f"{p}.self_attn.o_proj.bias", h2_key=f"L{i}.o.h2", is_accum=True, proj="o_proj")
+                wg = _load_linear(reader, f"{p}.mlp.gate_proj.weight", None, h2_key=f"L{i}.gateup.h2", proj="gate_proj")
+                wu = _load_linear(reader, f"{p}.mlp.up_proj.weight", None, h2_key=f"L{i}.gateup.h2", proj="up_proj")
+                wd = _load_linear(reader, f"{p}.mlp.down_proj.weight", None, h2_key=f"L{i}.down.h2", is_accum=True, proj="down_proj")
                 for lin in (wq, wk, wv, wo, wg, wu, wd):
                     self.block_params += lin.M * lin.K
                 kc = g.alloc((c.n_kv_heads, self.max_seq_len, c.head_dim), np.uint16, zero=False)
@@ -899,7 +952,7 @@ class HfInferenceEngine:
             min(c.vocab_size, self.lm_v_tile) * c.dim if self.lm_head.mode_id != 0 else 1,
         )
         max_act_elems = Tc * max(c.dim, c.hidden_dim, Dq)
-        need_w16 = (self.mode != "bf16") or (self.lm_head.mode_id != 0)
+        need_w16 = (self.mode != "bf16") or bool(self.bits_map) or (self.lm_head.mode_id != 0)
         self._prefill_bufs = {
             "toks": g.alloc((Tc,), np.int32),
             "tgts": g.alloc((self.lm_chunk,), np.int32),
@@ -1315,6 +1368,7 @@ class HfInferenceEngine:
         return {
             "mode": self.mode,
             "embed_mode": self.embed_mode,
+            "head_mode": self.head_mode,
             "group_size": self.group_size if self.mode in ("grouped_int4", "sl_v2_int4", "sl_v2_int3", "sl_v2_int2") else 0,
             "asymmetric": self.asymmetric if self.mode in ("grouped_int4", "sl_v2_int2") else False,
             "deadzone": self.deadzone if self.mode == "split_lattice_int4" else 0.0,

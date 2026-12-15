@@ -158,7 +158,11 @@ def main() -> int:
     ap.add_argument("--mse-clip", action="store_true")
     ap.add_argument("--hess-npz", type=Path, default=None)
     ap.add_argument("--embed-mode", choices=("bf16", "q8_0", "q6_0", "grouped_int4", "grouped_int4_asym"), default="bf16")
+    ap.add_argument("--head-mode", choices=("bf16", "q8_0", "q6_0", "grouped_int4", "grouped_int4_asym"), default=None)
     ap.add_argument("--quantize-lm-head", action="store_true")
+    ap.add_argument("--group-map", type=str, default=None, help="Comma-separated proj=int, e.g. q=32,k=32,v=16,o=32,gate=64,up=64,down=16")
+    ap.add_argument("--k-map", type=str, default=None, help="Comma-separated proj=float outlier fractions, e.g. v=0.02,down=0.025,gate=0,up=0")
+    ap.add_argument("--bits-map", type=str, default=None, help="Comma-separated proj=int bit-widths for sl_v2, e.g. v=4,down=4,gate=3,up=3")
     ap.add_argument("--max-seq-len", type=int, default=2560)
     ap.add_argument("--window", type=int, default=2048)
     ap.add_argument("--stride", type=int, default=2048)
@@ -169,6 +173,18 @@ def main() -> int:
     ap.add_argument("--skip-speed", action="store_true")
     ap.add_argument("--skip-ppl", action="store_true")
     args = ap.parse_args()
+
+    def _parse_map(spec: str | None, cast):
+        if not spec:
+            return None
+        out = {}
+        for item in spec.split(","):
+            item = item.strip()
+            if not item:
+                continue
+            k, v = item.split("=", 1)
+            out[k.strip()] = cast(v.strip())
+        return out
 
     tokens = np.load(args.tokens_npy).astype(np.int32)
     eng = HfInferenceEngine(
@@ -182,7 +198,11 @@ def main() -> int:
         mse_clip=args.mse_clip,
         hess_npz=args.hess_npz,
         embed_mode=args.embed_mode,
+        head_mode=args.head_mode,
         quantize_lm_head=args.quantize_lm_head,
+        group_size_map=_parse_map(args.group_map, int),
+        outlier_pct_map=_parse_map(args.k_map, float),
+        bits_map=_parse_map(args.bits_map, int),
     )
     try:
         # Optional logit parity check on first 128 tokens
@@ -232,6 +252,10 @@ def main() -> int:
                 "mse_clip": args.mse_clip,
                 "hess_npz": str(args.hess_npz) if args.hess_npz else None,
                 "embed_mode": eng.embed_mode,
+                "head_mode": eng.head_mode,
+                "group_size_map": dict(eng.group_size_map),
+                "outlier_pct_map": dict(eng.outlier_pct_map),
+                "bits_map": dict(eng.bits_map),
                 "quantize_lm_head": args.quantize_lm_head,
                 "window": args.window,
                 "stride": args.stride,

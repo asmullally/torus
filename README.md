@@ -27,6 +27,7 @@
    - Pure-Python `mmap` streaming single/sharded `.safetensors` loader (`BF16`/`F16`/`F32`, zero PyTorch or `safetensors` package) + self-contained L1-resident OpenMP C11 quantizer (`torus_quant.c`).
    - Vectorized `sm_120` decode kernels (`78` kernels total, `0` `.local` register spills across all `76` non-legacy kernels) with 2-stage Split-KV GQA attention, IEEE FP16-scale `grouped_int4` (`uint64_t` / `ld.global.nc.v4.b32`), plane-split `q6_0` (`6.50 bpw`) / `q8_0` embeddings & LM head, and a static C/CUDA-Graph decode driver (`torus_hf_decode.c`).
    - **Split-Lattice v2 (`sl_v2_int4`, plane-split `sl_v2_int3`, `sl_v2_int2`):** Dense grouped base `Z` plus a 16-bit/entry 256-column tiled sparse dyadic tail `u16k8` (`(local_col8 << 8) | int8`, additive splitting for `|k| > 127`) and two-tier same-grid hot-tile scatter-add scheduling to eliminate massive-activation straggler-row stalls (`+69%` on `Qwen2.5-1.5B`, `254 → 430 tok/s`).
+   - **Mixed-group, mixed-bit, and untied head support:** Per-projection `group_size_map` (`--group-map`, `g=16/32/64/128`), `outlier_pct_map` (`--k-map`), `bits_map` (`--bits-map`, e.g. `v=4,down=4` on top of 3-bit), and separate `--head-mode` for untied models (`Qwen2.5-7B/14B`, e.g. `grouped_int4` `tok_emb` + `q6_0` `lm_head`).
    - Isolated-process benchmark CLI (`benchmarks/bench_hf_quant.py`) reporting exact binary MiB (`block_weights_mib`, `total_weights_mib`, `peak_live_buffers_mib`), `cuMemGetInfo_v2` peak delta, full-window and `llama.cpp`-matched second-half perplexity, and sustained CUDA-Graph decode throughput.
 
 ---
@@ -111,7 +112,7 @@ All memory figures below are in binary **MiB** (`bytes / 2²⁰`) with explicit 
 
 ---
 
-## Pretrained LLM Benchmarks (`Qwen2.5-1.5B / 3B / 7B`, RTX 5080 `sm_120`)
+## Pretrained LLM Benchmarks (`Qwen2.5-1.5B / 3B / 7B / 14B`, RTX 5080 `sm_120`)
 
 All TORUS measurements below run in isolated subprocesses via `benchmarks/bench_hf_quant.py` (`960 GB/s` theoretical GDDR7 peak), calibrated strictly on `64 × 512` `WikiText-2 train` tokens (zero exposure to `WikiText-2 test`, `C4`, or `HumanEval`). Perplexity uses `146 × 2048` (`149,504` scored second-half tokens, matching `llama-perplexity -c 2048`) on WikiText-2 and `151 × 2048` on C4 validation. `llama.cpp` baselines use prebuilt CUDA 12.8 `b13331` (`sm_120`, `USE_GRAPHS=1`, `-fa 1`).
 
@@ -191,7 +192,21 @@ Evaluated via isolated-subprocess unit-test execution (`5s` timeout, greedy 0-sh
 
 ### Bottom Line (What Wins & What Doesn't)
 - **Where `sl_v2` wins:** Across **uniform linear PTQ** — beating strictly matched `SpQR FP16` (32 bits/outlier vs `u16k8` 16 bits/outlier on the 1.5B 32-chunk screen: `-0.04` at 4-bit, `-0.23` at 3-bit, `-9.95` at 2-bit), `grouped_int4`, `llama.cpp Q4_0` across `1.5B/3B/7B`, official `Qwen2.5-1.5B-Instruct` `AWQ`/`GPTQ-Int4` on both `WT2` and unseen `C4` (at `+0.104` bpw), non-imatrix `llama.cpp` on `1.5B/3B`, and `imat Q3_K_M` on `3B` (`8.01` vs `11.01`).
-- **Where `llama.cpp` wins:** Once given the **same** calibration via `--imatrix`, `llama.cpp`'s mixed-precision `g=16/32` double-quantized k-quants (`Q4_K_M`, `Q2_K`) and nonlinear codebook `IQ` quants (`IQ3_M`, `IQ2_M`) beat uniform `sl_v2` on `1.5B` and `3B` (and static k-quants hold a narrow edge on `7B`). On decode speed, dense zero-SDK `grp_sym_g32_q6_mse` reaches `75.1%` of `960 GB/s` on `7B` (`176.5 tok/s`, matching `Q4_K_M` `175.2 tok/s`), while sparse `sl_v2` runs at `~57–91%` of the corresponding `llama.cpp` tier on `7B` (`63.9–65.8%` of `960 GB/s` at 4-bit).
+- **Where `llama.cpp` wins:** Once given the **same** calibration via `--imatrix`, `llama.cpp`'s mixed-precision `g=16/32` double-quantized k-quants (`Q4_K_M`, `Q2_K`) and nonlinear codebook `IQ` quants (`IQ4_NL`, `IQ3_M`, `IQ2_M`) beat `sl_v2` on both quality and speed across `1.5B–14B` (except `3B imat Q3_K_M`, where `sl_v2` wins `7.90–8.01` vs `11.01`). On decode speed, dense zero-SDK `grouped_int4` reaches `73.0–76.3%` of `960 GB/s` on `7B–14B` (`175.1–176.5 tok/s` on `7B`, `85.5 tok/s` on `14B`, matching `Q4_K_M`), while sparse `sl_v2` runs at `~60–66%` of `960 GB/s` at 4-bit (`~76–84%` of `Q4_K_M`).
+
+### Phase 2b: Iso-Budget Mixed-Group Ablation & `Qwen2.5-14B` Scaling
+
+To test whether sparse `u16k8` corrections still earn their storage and compute cost when dense quantization gets the exact same mixed-group allocation, we tested `mix_user` (`q=32, k=32, v=16, o=32, gate=64, up=64, down=16` — exact zero-sum FFN scale budget vs uniform `g=32`, plus `+0.50 bpw` on `v_proj`), `mix_tight` (`q/k/v/o/down=16, gate/up=32`), and mixed-bit `slv2_34_vd_p15` (`v/down=4b g=64`, rest `3b g=64/128`, `K=1.5%`). Untied `7B` and `14B` use `--embed-mode grouped_int4 --head-mode q6_0` (matching `llama.cpp`'s `Q4` embed + `Q6_K` head). `3B`/`7B`/`14B` imatrix GGUFs are requantized from `Q8_0` using the exact same `64 × 512` `WikiText-2 train` text (`14B` streaming Hessians ran in `1,626 MiB` flat peak live VRAM across all 48 layers in `126.9s`).
+
+| Model | `dense_mix_tight` (`~4.71–4.75`) | `slv2_mix_user_p10` (`~4.71`) | `slv2_mix_user_p17` (`~4.82`) | `llama.cpp Q4_K_M` (static / **imat**) | `llama.cpp IQ4_NL` (imat) | `slv2_34_vd_p15` (`~3.75–3.78`) | `llama.cpp Q3_K_M` (static / **imat**) |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| **1.5B** | `916.4 MiB` · `8.6751` · `543.5 t/s` | `918.2 MiB` · `8.5913` · `402.9 t/s` | `935.7 MiB` · `8.5627` · `371.5 t/s` | `934.7 MiB` · `8.6023` / **`8.4988`** | `887.3 MiB` · `8.5600` (`534.6 t/s`) | `770.9 MiB` · `9.3239` · `426.8 t/s` | `780.3 MiB` · `9.4997` / **`9.0336`** |
+| **3B** | `1799.0 MiB` · `7.4725` · `325.2 t/s` | `1800.6 MiB` · `7.4210` · `251.1 t/s` | `1837.6 MiB` · `7.4002` · `232.5 t/s` | `1833.0 MiB` · `7.4605` / **`7.3330`** | `1.69 GiB` · `7.3763` (`349.3 t/s`) | `1487.7 MiB` · **`7.9045`** · `255.6 t/s` | `1515.5 MiB` · `11.9363` / `11.0142` |
+| **7B** | `4378.7 MiB` · `6.3197` · `170.8 t/s` (`76.3%`) | `4377.5 MiB` · `6.2742` · `145.3 t/s` | `4464.6 MiB` · `6.2632` · `138.8 t/s` | `4464.6 MiB` · `6.2598` / **`6.2260`** | `4.13 GiB` · `6.2542` (`184.5 t/s`) | `3642.0 MiB` · `6.5587` · `154.0 t/s` | `3625.0 MiB` · `6.5518` / **`6.4225`** |
+| **14B** | `8494.1 MiB` · `4.9455` · `82.7 t/s` (`73.0%`) | `8441.5 MiB` · `4.9150` · `70.5 t/s` | `8619.1 MiB` · `4.9061` · `67.3 t/s` | `8.37 GiB` · `4.9012` / **`4.8664`** | `7.96 GiB` · `4.9061` (`93.7 t/s`) | `6919.2 MiB` · `5.3051` · `76.8 t/s` | `6.83 GiB` · `5.2930` / **`5.1756`** |
+
+- **Storage verdict:** Across a 10× span (`1.5B → 14B`), `slv2_mix_user_p10` consistently beats equal-budget mixed-group dense INT4 (`-0.0838` / `-0.0515` / `-0.0455` / `-0.0305` WT2; on `1.5B` unseen `C4`, `14.7552` vs `14.8953`, `-0.1401`), and on `1.5B` `slv2_mix_user_p17` (`935.7 MiB`, `8.5627`) beats `dense_all_g16` (`962.3 MiB`, `8.6243`) at `26.6 MiB` smaller. At `4.50 bpw`, `slv2_mix_wide_p125` (`885.3 MiB`, `8.6327`) also beats `imat Q4_0` (`888.4 MiB`, `8.7169`).
+- **Compute & `imatrix` verdict:** On `1.5B`, `imat Q4_0` (`8.7169`) beats our identical-format `grp_sym_g32` (`8.7637`) by `-0.0468` (iterative WLS rounding vs 6-point MSE grid), and nonlinear/asymmetric `imat IQ4_NL` / `Q4_K_M` retain the overall quality × speed Pareto lead (`slv2_mix_user_p17` matches `imat IQ4_NL` PPL within `0.000–0.024` across `1.5B–14B`, at `~4–6%` larger size and `~20–30%` slower decode, and trails `imat Q4_K_M` by `+0.037–0.067` PPL). Zeroing `K` on `gate/up` hurt (`8.6626` vs `8.5913` on `1.5B`), whereas mixed-bit `v/down=4b` at 3-bit (`slv2_34_vd_p15`) saved `-0.073` to `-0.137` WT2 (`-0.311` C4) and gained `+7–40 tok/s` over uniform 3-bit `sl_v2`.
 
 ---
 

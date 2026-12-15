@@ -299,23 +299,91 @@ class TestHfInferenceGPU(unittest.TestCase):
         h2 = rng.uniform(0.5, 5.0, size=(K,)).astype(np.float32)
         w16 = g.alloc((M, K), np.uint16)
         for bits, asym in ((4, False), (3, False), (2, True), (2, False)):
-            sv = pack_split_lattice_v2(W, g, bits=bits, group_size=64, outlier_pct=0.02, asymmetric=asym, h2=h2)
-            g.sl_v2_dequant_bf16(
-                sv.w_packed, sv.w_aux, sv.scales_fp16,
-                sv.k_row_ptr, sv.k_tile_cnt, sv.k_entries, sv.k_q_exp,
-                w16, M, K, 64, sv.flag,
-            )
-            wdq = bf16_to_f32(w16.to_numpy())
-            # Extreme outliers must be recovered accurately without clipping!
-            self.assertLess(abs(float(wdq[3, 17]) - 25.0), 0.35, f"bits={bits} asym={asym} split err: {wdq[3,17]}")
-            self.assertLess(abs(float(wdq[3, 300]) + 18.5), 0.35, f"bits={bits} asym={asym} split err: {wdq[3,300]}")
-            self.assertLess(abs(float(wdq[19, 255]) - 40.0), 0.5, f"bits={bits} asym={asym} split err: {wdq[19,255]}")
+            for gs in (16, 64):
+                sv = pack_split_lattice_v2(W, g, bits=bits, group_size=gs, outlier_pct=0.02, asymmetric=asym, h2=h2)
+                g.sl_v2_dequant_bf16(
+                    sv.w_packed, sv.w_aux, sv.scales_fp16,
+                    sv.k_row_ptr, sv.k_tile_cnt, sv.k_entries, sv.k_q_exp,
+                    w16, M, K, gs, sv.flag,
+                )
+                wdq = bf16_to_f32(w16.to_numpy())
+                # Extreme outliers must be recovered accurately without clipping!
+                self.assertLess(abs(float(wdq[3, 17]) - 25.0), 0.35, f"bits={bits} gs={gs} asym={asym} split err: {wdq[3,17]}")
+                self.assertLess(abs(float(wdq[3, 300]) + 18.5), 0.35, f"bits={bits} gs={gs} asym={asym} split err: {wdq[3,300]}")
+                self.assertLess(abs(float(wdq[19, 255]) - 40.0), 0.5, f"bits={bits} gs={gs} asym={asym} split err: {wdq[19,255]}")
         # Q6_0 exactness vs dequant
         q6 = pack_q6_0(W, g, group_size=32)
         g.q6_0_dequant_bf16_ptr(q6.w_lo4.ptr.value, q6.w_hi2.ptr.value, q6.scales_fp16.ptr.value, w16, M, K, 32)
         wdq6 = bf16_to_f32(w16.to_numpy())
         rel = float(np.linalg.norm(wdq6 - W) / np.linalg.norm(W))
         self.assertLess(rel, 0.03)
+
+    def test_mixed_group_k_bits_and_untied_head_mode(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            cfg, ref = _make_tiny_qwen(p, seed=19)
+            # Rewrite as untied checkpoint with distinct lm_head.weight
+            cfg["tie_word_embeddings"] = False
+            (p / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+            rng = np.random.default_rng(23)
+            raw = {k: ("BF16", f32_to_bf16(v)) for k, v in ref.items()}
+            raw["lm_head.weight"] = ("BF16", f32_to_bf16(rng.normal(0.0, 0.08, size=(cfg["vocab_size"], cfg["hidden_size"])).astype(np.float32)))
+            _write_safetensors(p / "model.safetensors", raw)
+
+            ids = np.array([1, 7, 13, 42, 5, 19, 100, 3], dtype=np.int32)
+            mixed_gs = {"q": 32, "k": 32, "v": 16, "o": 32, "gate": 64, "up": 64, "down": 16}
+
+            # Verify exact zero-sum FFN scale offset + v_proj delta vs uniform g=32
+            eu = HfInferenceEngine(p, mode="grouped_int4", group_size=32, mse_clip=True, embed_mode="grouped_int4", head_mode="q6_0", max_seq_len=64, prefill_chunk=8, lm_chunk=6)
+            em = HfInferenceEngine(p, mode="grouped_int4", group_size_map=mixed_gs, mse_clip=True, embed_mode="grouped_int4", head_mode="q6_0", max_seq_len=64, prefill_chunk=8, lm_chunk=6)
+            try:
+                self.assertFalse(em.embed_tied_with_head)
+                self.assertEqual(em.tok_emb.mode_id, 2)
+                self.assertEqual(em.lm_head.mode_id, 5)
+                du = sum(l.weight_bytes for l in eu.layers)
+                dm = sum(l.weight_bytes for l in em.layers)
+                # v_proj: 2 layers * 128 * 256 weights, +0.50 bpw = +4096 bytes exact
+                self.assertEqual(dm - du, 2 * 128 * 256 // 16)
+                lp = em.prefill(ids, return_last_logits=True)
+                assert lp is not None
+                em.reset_cache()
+                ld = None
+                for t in ids:
+                    ld = em.decode_step(int(t))
+                assert ld is not None
+                self.assertGreater(float(np.dot(lp, ld) / (np.linalg.norm(lp) * np.linalg.norm(ld))), 0.999)
+            finally:
+                eu.close()
+                em.close()
+
+            # Verify sl_v2 mixed-group + non-uniform K% (with exact 0.0 on gate/up) + mixed bits (3/4 and 2/4 asym)
+            for kw in (
+                {"mode": "sl_v2_int4", "group_size_map": mixed_gs, "outlier_pct_map": {"q": 0.005, "k": 0.005, "v": 0.03, "o": 0.01, "gate": 0.0, "up": 0.0, "down": 0.025}},
+                {"mode": "sl_v2_int3", "group_size_map": mixed_gs, "bits_map": {"v": 4, "down": 4}, "outlier_pct_map": {"v": 0.02, "down": 0.02, "gate": 0.005, "up": 0.005, "q": 0.005, "k": 0.005, "o": 0.01}},
+                {"mode": "sl_v2_int2", "group_size_map": mixed_gs, "bits_map": {"v": 4, "down": 4}, "asymmetric": True, "outlier_pct": 0.02},
+            ):
+                eq = HfInferenceEngine(p, embed_mode="grouped_int4", head_mode="q6_0", max_seq_len=64, prefill_chunk=8, lm_chunk=6, **kw)
+                try:
+                    self.assertTrue(eq.using_cuda_graph)
+                    if kw["mode"] == "sl_v2_int4":
+                        self.assertEqual(eq.layers[0].w_gate.weight.k_nnz, 0)  # type: ignore[union-attr]
+                        self.assertGreater(eq.layers[0].w_down.weight.k_nnz, 0)  # type: ignore[union-attr]
+                    lp = eq.prefill(ids, return_last_logits=True)
+                    assert lp is not None
+                    eq.reset_cache()
+                    ld = None
+                    for t in ids:
+                        ld = eq.decode_step(int(t))
+                    assert ld is not None
+                    self.assertGreater(float(np.dot(lp, ld) / (np.linalg.norm(lp) * np.linalg.norm(ld))), 0.999, f"mismatch for {kw}")
+                finally:
+                    eq.close()
+
+            # Reject mismatched gate/up group_size and unknown keys
+            with self.assertRaises(ValueError):
+                HfInferenceEngine(p, mode="grouped_int4", group_size_map={"gate": 32, "up": 64})
+            with self.assertRaises(ValueError):
+                HfInferenceEngine(p, mode="grouped_int4", group_size_map={"bad_proj": 32})
 
 
 if __name__ == "__main__":
