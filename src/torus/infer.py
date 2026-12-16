@@ -608,8 +608,10 @@ class TorusInferenceEngine:
         IMPORTANT: This routine downloads `0..cur_pos`, computes the theoretical
         compressed bitrate and distortion on CPU via `compress_and_reconstruct()`,
         and writes the *reconstructed* FP32 prefix back into the existing full-size
-        GPU `k_cache` / `v_cache` buffers. It does **not** reduce allocated GPU VRAM
-        yet; it measures causal compression quality and theoretical bitrate only.
+        GPU `k_cache` / `v_cache` buffers. It does **not** reduce allocated GPU VRAM;
+        it measures causal compression quality and theoretical bitrate only. For true
+        VRAM-resident GPU KV-cache compression (zero dense allocation), use
+        `torus.hf_infer.HfInferenceEngine(..., kv_mode=...)`.
         """
         T_cur = self.cur_pos
         if T_cur < 8:

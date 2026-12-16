@@ -121,8 +121,11 @@ typedef struct {
     uint64_t norm2_w;
     HfWeightDesc wq, wk, wv, wo;
     HfWeightDesc w_gate, w_up, w_down;
-    uint64_t k_cache;     /* BF16 (H_kv, max_T, Dh) */
-    uint64_t v_cache;     /* BF16 (H_kv, max_T, Dh) */
+    uint64_t k_cache;     /* BF16 (H_kv, max_T, Dh) [kv_mode=0] or k_sink (H_kv, 4, Dh) [kv_mode>0] */
+    uint64_t v_cache;     /* BF16 (H_kv, max_T, Dh) [kv_mode=0] or v_sink (H_kv, 4, Dh) [kv_mode>0] */
+    uint64_t k_tail;      /* BF16 (H_kv, 128, Dh) [kv_mode>0] */
+    uint64_t v_tail;      /* BF16 (H_kv, 128, Dh) [kv_mode>0] */
+    uint64_t kv_ptrs[12]; /* kv_mode=1: [kd,km,vd,vm]; kv_mode=2: [Uk,Vk,Sk,kc,ke,kq,Uv,Vv,Sv,vc,ve,vq] */
     uint64_t hot_swiglu_rows; /* optional uint32[n_hot_swiglu_rows] */
     int32_t  n_hot_swiglu_rows;
     int32_t  _pad;
@@ -155,8 +158,14 @@ typedef struct {
     CUfunction fn_gqa_s1;
     CUfunction fn_gqa_s2;
     CUfunction fn_argmax;
+    CUfunction fn_rope_kv_st;
+    CUfunction fn_gqa_s1_kivi;
+    CUfunction fn_kv_kivi_retire;
+    CUfunction fn_gqa_s1_fact;
+    CUfunction fn_kv_fact_retire;
 
     int32_t n_layers, D, Hid, H, H_kv, Dh, V, max_T, num_splits;
+    int32_t kv_mode, k_bits, k_gs, v_bits, v_gs, kv_rank, kv_sp_max, max_blocks;
     float   rms_eps;
 
     HfWeightDesc tok_emb;
@@ -347,15 +356,12 @@ static CUresult hf_emit_pass(const HfDecodeCtx *c, int with_argmax) {
         if ((rc = hf_emit_gemv(c, &lay->wq, c->h, c->q_buf, 0)) != 0) return rc;
         if ((rc = hf_emit_gemv(c, &lay->wk, c->h, c->k_buf, 0)) != 0) return rc;
         if ((rc = hf_emit_gemv(c, &lay->wv, c->h, c->v_buf, 0)) != 0) return rc;
-        {
+        if (c->kv_mode == 0) {
             uint64_t qp = c->q_buf, kp = c->k_buf, vp = c->v_buf;
             uint64_t kc = lay->k_cache, vc = lay->v_cache;
             uint64_t ct = c->cos_tab, st_t = c->sin_tab, ds = c->d_state;
             void *a[] = {&qp, &kp, &vp, &kc, &vc, &ct, &st_t, &ds, &H, &H_kv, &Dh, &max_T};
             if ((rc = g_hcu.launch(c->fn_rope_kv, (unsigned int)H, 1, 1, 64, 1, 1, 0, c->stream, a, NULL)) != 0) return rc;
-        }
-        {
-            uint64_t qp = c->q_buf, kc = lay->k_cache, vc = lay->v_cache, ds = c->d_state;
             uint64_t pm = c->partial_m, pl = c->partial_l, po = c->partial_o;
             int32_t ns = c->num_splits;
             void *a1[] = {&qp, &kc, &vc, &pm, &pl, &po, &H, &H_kv, &max_T, &ds, &Dh, &ns, &scale};
@@ -363,6 +369,43 @@ static CUresult hf_emit_pass(const HfDecodeCtx *c, int with_argmax) {
             uint64_t ao = c->attn;
             void *a2[] = {&pm, &pl, &po, &ao, &H, &Dh, &ns};
             if ((rc = g_hcu.launch(c->fn_gqa_s2, (unsigned int)H, 1, 1, 128, 1, 1, 0, c->stream, a2, NULL)) != 0) return rc;
+        } else if (c->kv_mode == 1) {
+            uint64_t qp = c->q_buf, kp = c->k_buf, vp = c->v_buf;
+            uint64_t ks = lay->k_cache, vs = lay->v_cache, kt = lay->k_tail, vt = lay->v_tail;
+            uint64_t kd = lay->kv_ptrs[0], km = lay->kv_ptrs[1], vd = lay->kv_ptrs[2], vm = lay->kv_ptrs[3];
+            uint64_t ct = c->cos_tab, st_t = c->sin_tab, ds = c->d_state;
+            void *aw[] = {&qp, &kp, &vp, &ks, &vs, &kt, &vt, &ct, &st_t, &ds, &H, &H_kv, &Dh, &max_T};
+            if ((rc = g_hcu.launch(c->fn_rope_kv_st, (unsigned int)H, 1, 1, 64, 1, 1, 0, c->stream, aw, NULL)) != 0) return rc;
+            uint64_t pm = c->partial_m, pl = c->partial_l, po = c->partial_o;
+            int32_t kb = c->k_bits, kg = c->k_gs, vb = c->v_bits, vg = c->v_gs, mb = c->max_blocks, ns = c->num_splits;
+            void *a1[] = {&qp, &ks, &vs, &kt, &vt, &kd, &km, &vd, &vm, &pm, &pl, &po, &ds, &H, &H_kv, &Dh, &kb, &kg, &vb, &vg, &mb, &ns, &scale};
+            if ((rc = g_hcu.launch(c->fn_gqa_s1_kivi, (unsigned int)H, (unsigned int)ns, 1, 128, 1, 1, 0, c->stream, a1, NULL)) != 0) return rc;
+            uint64_t ao = c->attn;
+            void *a2[] = {&pm, &pl, &po, &ao, &H, &Dh, &ns};
+            if ((rc = g_hcu.launch(c->fn_gqa_s2, (unsigned int)H, 1, 1, 128, 1, 1, 0, c->stream, a2, NULL)) != 0) return rc;
+            int32_t dpos = 0;
+            void *ar[] = {&kt, &vt, &kd, &km, &vd, &vm, &ds, &dpos, &H_kv, &Dh, &kb, &kg, &vb, &vg, &mb};
+            if ((rc = g_hcu.launch(c->fn_kv_kivi_retire, (unsigned int)H_kv, 1, 1, 128, 1, 1, 0, c->stream, ar, NULL)) != 0) return rc;
+        } else {
+            uint64_t qp = c->q_buf, kp = c->k_buf, vp = c->v_buf;
+            uint64_t ks = lay->k_cache, vs = lay->v_cache, kt = lay->k_tail, vt = lay->v_tail;
+            uint64_t uk = lay->kv_ptrs[0], vk = lay->kv_ptrs[1], sk = lay->kv_ptrs[2];
+            uint64_t kcnt = lay->kv_ptrs[3], kent = lay->kv_ptrs[4], kqe = lay->kv_ptrs[5];
+            uint64_t uv = lay->kv_ptrs[6], vv = lay->kv_ptrs[7], sv = lay->kv_ptrs[8];
+            uint64_t vcnt = lay->kv_ptrs[9], vent = lay->kv_ptrs[10], vqe = lay->kv_ptrs[11];
+            uint64_t ct = c->cos_tab, st_t = c->sin_tab, ds = c->d_state;
+            void *aw[] = {&qp, &kp, &vp, &ks, &vs, &kt, &vt, &ct, &st_t, &ds, &H, &H_kv, &Dh, &max_T};
+            if ((rc = g_hcu.launch(c->fn_rope_kv_st, (unsigned int)H, 1, 1, 64, 1, 1, 0, c->stream, aw, NULL)) != 0) return rc;
+            uint64_t pm = c->partial_m, pl = c->partial_l, po = c->partial_o;
+            int32_t r = c->kv_rank, sp = c->kv_sp_max, mb = c->max_blocks, ns = c->num_splits;
+            void *a1[] = {&qp, &ks, &vs, &kt, &vt, &uk, &vk, &sk, &kcnt, &kent, &kqe, &uv, &vv, &sv, &vcnt, &vent, &vqe, &pm, &pl, &po, &ds, &H, &H_kv, &Dh, &r, &sp, &mb, &ns, &scale};
+            if ((rc = g_hcu.launch(c->fn_gqa_s1_fact, (unsigned int)H, (unsigned int)ns, 1, 128, 1, 1, 0, c->stream, a1, NULL)) != 0) return rc;
+            uint64_t ao = c->attn;
+            void *a2[] = {&pm, &pl, &po, &ao, &H, &Dh, &ns};
+            if ((rc = g_hcu.launch(c->fn_gqa_s2, (unsigned int)H, 1, 1, 128, 1, 1, 0, c->stream, a2, NULL)) != 0) return rc;
+            int32_t dpos = 0;
+            void *ar[] = {&kt, &vt, &uk, &vk, &sk, &kcnt, &kent, &kqe, &uv, &vv, &sv, &vcnt, &vent, &vqe, &ds, &dpos, &H_kv, &Dh, &r, &sp, &mb};
+            if ((rc = g_hcu.launch(c->fn_kv_fact_retire, (unsigned int)H_kv, 2, 1, 128, 1, 1, 0, c->stream, ar, NULL)) != 0) return rc;
         }
         if ((rc = hf_emit_gemv(c, &lay->wo, c->attn, c->x, 1)) != 0) return rc;
         {
@@ -404,8 +447,8 @@ static int hf_capture(HfDecodeCtx *c, int with_argmax, CUgraphExec *out_exec) {
 void hf_decode_destroy(void *handle);
 
 void *hf_decode_create(
-    void **fns,           /* 26 CUfunction handles */
-    const int32_t *dims,  /* 9 ints: n_layers, D, Hid, H, H_kv, Dh, V, max_T, num_splits */
+    void **fns,           /* 31 CUfunction handles */
+    const int32_t *dims,  /* 16 ints: n_layers, D, Hid, H, H_kv, Dh, V, max_T, num_splits, kv_mode, k_bits, k_gs, v_bits, v_gs, kv_rank, kv_sp_max */
     float rms_eps,
     const uint64_t *ptrs, /* 18 device ptrs: ..., inv_rms1, d_state, d_out_toks, hot_gu */
     const HfWeightDesc *tok_emb,
@@ -443,10 +486,19 @@ void *hf_decode_create(
     c->fn_gqa_s1       = fns[23];
     c->fn_gqa_s2       = fns[24];
     c->fn_argmax       = fns[25];
+    c->fn_rope_kv_st   = fns[26];
+    c->fn_gqa_s1_kivi  = fns[27];
+    c->fn_kv_kivi_retire = fns[28];
+    c->fn_gqa_s1_fact  = fns[29];
+    c->fn_kv_fact_retire = fns[30];
 
     c->n_layers = dims[0]; c->D = dims[1]; c->Hid = dims[2];
     c->H = dims[3]; c->H_kv = dims[4]; c->Dh = dims[5];
     c->V = dims[6]; c->max_T = dims[7]; c->num_splits = dims[8];
+    c->kv_mode = dims[9]; c->k_bits = dims[10]; c->k_gs = dims[11];
+    c->v_bits = dims[12]; c->v_gs = dims[13]; c->kv_rank = dims[14]; c->kv_sp_max = dims[15];
+    int32_t mb = (c->max_T > 4) ? ((c->max_T - 4 + 127) / 128) : 1;
+    c->max_blocks = mb > 0 ? mb : 1;
     c->rms_eps = rms_eps;
 
     c->norm_f_w = ptrs[0];

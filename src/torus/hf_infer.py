@@ -26,7 +26,7 @@ import math
 import os
 import subprocess
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
@@ -42,6 +42,7 @@ _QUANT_LIB: ctypes.CDLL | None = None
 _QUANT_LIB_TRIED: bool = False
 _MSE_SHRINKS = np.array([1.00, 0.92, 0.84, 0.76, 0.66, 0.56], dtype=np.float32)
 _VALID_EMBED_MODES = ("bf16", "q8_0", "q6_0", "grouped_int4", "grouped_int4_asym")
+_VALID_KV_MODES = ("bf16", "kivi_int4", "kivi_4_2", "kivi_int2", "sl_kv_factored")
 _PROJ_NAMES = ("q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj")
 _PROJ_ALIASES = {
     "q": "q_proj", "k": "k_proj", "v": "v_proj", "o": "o_proj",
@@ -98,6 +99,9 @@ class _CHfLayerDesc(ctypes.Structure):
         ("w_down", _CHfWeightDesc),
         ("k_cache", ctypes.c_uint64),
         ("v_cache", ctypes.c_uint64),
+        ("k_tail", ctypes.c_uint64),
+        ("v_tail", ctypes.c_uint64),
+        ("kv_ptrs", ctypes.c_uint64 * 12),
         ("hot_swiglu_rows", ctypes.c_uint64),
         ("n_hot_swiglu_rows", ctypes.c_int32),
         ("_pad", ctypes.c_int32),
@@ -679,8 +683,23 @@ class _HfLayer:
     w_down: HfLinear
     k_cache: GpuBuffer
     v_cache: GpuBuffer
+    k_tail: GpuBuffer | None = None
+    v_tail: GpuBuffer | None = None
+    kv_bufs: list[GpuBuffer | None] = field(default_factory=list)
     hot_swiglu_rows: GpuBuffer | None = None
     n_hot_swiglu_rows: int = 0
+
+    @property
+    def kv_bytes(self) -> int:
+        tot = self.k_cache.nbytes + self.v_cache.nbytes
+        if self.k_tail is not None:
+            tot += self.k_tail.nbytes
+        if self.v_tail is not None:
+            tot += self.v_tail.nbytes
+        for b in self.kv_bufs:
+            if b is not None:
+                tot += b.nbytes
+        return tot
 
     @property
     def weight_bytes(self) -> int:
@@ -730,12 +749,19 @@ class HfInferenceEngine:
         group_size_map: dict[str, int] | None = None,
         outlier_pct_map: dict[str, float] | None = None,
         bits_map: dict[str, int] | None = None,
+        kv_mode: str = "bf16",
+        kv_k_gs: int | None = None,
+        kv_v_gs: int | None = None,
+        kv_rank: int = 16,
+        kv_sp_max: int = 328,
         num_kv_splits: int = 32,
         use_cuda_graph: bool = True,
         gpu: TorusGpuBackend | None = None,
     ) -> None:
         if mode not in ("bf16", "rtn_row_int4", "grouped_int4", "split_lattice_int4", "sl_v2_int4", "sl_v2_int3", "sl_v2_int2"):
             raise ValueError(f"Unsupported mode: {mode}")
+        if kv_mode not in _VALID_KV_MODES:
+            raise ValueError(f"Unsupported kv_mode: {kv_mode}; expected one of {_VALID_KV_MODES}")
         if quantize_lm_head and embed_mode == "bf16":
             embed_mode = "grouped_int4"
         if embed_mode not in _VALID_EMBED_MODES:
@@ -790,6 +816,28 @@ class HfInferenceEngine:
                     if k.endswith(".h2"):
                         self.hess_map[k] = np.ascontiguousarray(hz_f[k], dtype=np.float32)
         self.quantize_lm_head = bool(eff_head_mode != "bf16")
+        self.kv_mode = kv_mode
+        if kv_mode == "bf16":
+            self.kv_mode_id, self.kv_k_bits, self.kv_v_bits = 0, 16, 16
+            self.kv_k_gs, self.kv_v_gs = 128, 128
+        elif kv_mode in ("kivi_int4", "kivi_4_2", "kivi_int2"):
+            self.kv_mode_id = 1
+            self.kv_k_bits = 4 if kv_mode in ("kivi_int4", "kivi_4_2") else 2
+            self.kv_v_bits = 4 if kv_mode == "kivi_int4" else 2
+            self.kv_k_gs = int(128 if kv_k_gs is None else kv_k_gs)
+            self.kv_v_gs = int((32 if kv_mode == "kivi_4_2" else 128) if kv_v_gs is None else kv_v_gs)
+            if self.kv_k_gs not in (32, 64, 128) or self.kv_v_gs not in (32, 64, 128):
+                raise ValueError(f"KIVI kv_k_gs/kv_v_gs must be in (32, 64, 128), got {self.kv_k_gs}/{self.kv_v_gs}")
+        else:
+            self.kv_mode_id, self.kv_k_bits, self.kv_v_bits = 2, 8, 8
+            self.kv_k_gs, self.kv_v_gs = 128, 128
+            if not (1 <= int(kv_rank) <= 32):
+                raise ValueError(f"sl_kv_factored requires 1 <= kv_rank <= 32, got {kv_rank}")
+            if not (0 <= int(kv_sp_max) <= 4096):
+                raise ValueError(f"sl_kv_factored requires 0 <= kv_sp_max <= 4096, got {kv_sp_max}")
+        self.kv_rank = int(kv_rank)
+        self.kv_sp_max = int(kv_sp_max)
+        self.kv_max_blocks = max(1, (self.max_seq_len - 4 + 127) // 128) if self.max_seq_len > 4 else 1
         self.num_kv_splits = int(max(1, min(64, num_kv_splits)))
         self.lm_v_tile = 16384
         self.cur_pos = 0
@@ -800,6 +848,13 @@ class HfInferenceEngine:
         c = self.cfg
         if c.head_dim > 128 or (c.head_dim % 2) != 0:
             raise ValueError(f"HfInferenceEngine supports even head_dim <= 128, got {c.head_dim}")
+        if self.kv_mode_id > 0:
+            if (c.head_dim % 4) != 0:
+                raise ValueError(f"Compressed KV-cache requires head_dim divisible by 4, got {c.head_dim}")
+            if self.kv_mode_id == 1:
+                self.kv_v_gs = min(self.kv_v_gs, c.head_dim)
+                if (c.head_dim % self.kv_v_gs) != 0:
+                    raise ValueError(f"head_dim={c.head_dim} must be divisible by kv_v_gs={self.kv_v_gs}")
 
         t0 = time.perf_counter()
         self.block_params = 0
@@ -878,8 +933,47 @@ class HfInferenceEngine:
                 wd = _load_linear(reader, f"{p}.mlp.down_proj.weight", None, h2_key=f"L{i}.down.h2", is_accum=True, proj="down_proj")
                 for lin in (wq, wk, wv, wo, wg, wu, wd):
                     self.block_params += lin.M * lin.K
-                kc = g.alloc((c.n_kv_heads, self.max_seq_len, c.head_dim), np.uint16, zero=False)
-                vc = g.alloc((c.n_kv_heads, self.max_seq_len, c.head_dim), np.uint16, zero=False)
+                k_tail: GpuBuffer | None = None
+                v_tail: GpuBuffer | None = None
+                kv_bufs: list[GpuBuffer | None] = []
+                if self.kv_mode_id == 0:
+                    kc = g.alloc((c.n_kv_heads, self.max_seq_len, c.head_dim), np.uint16, zero=False)
+                    vc = g.alloc((c.n_kv_heads, self.max_seq_len, c.head_dim), np.uint16, zero=False)
+                else:
+                    # True VRAM-resident layout: tiny 4-token sink + 128-token active tail (NO dense max_T buffer!)
+                    kc = g.alloc((c.n_kv_heads, 4, c.head_dim), np.uint16, zero=False)
+                    vc = g.alloc((c.n_kv_heads, 4, c.head_dim), np.uint16, zero=False)
+                    k_tail = g.alloc((c.n_kv_heads, 128, c.head_dim), np.uint16, zero=False)
+                    v_tail = g.alloc((c.n_kv_heads, 128, c.head_dim), np.uint16, zero=False)
+                    mb = self.kv_max_blocks
+                    if self.kv_mode_id == 1:
+                        k_rb = c.head_dim // 2 if self.kv_k_bits == 4 else c.head_dim // 4
+                        v_rb = c.head_dim // 2 if self.kv_v_bits == 4 else c.head_dim // 4
+                        ng_k = 128 // self.kv_k_gs
+                        ng_v = c.head_dim // self.kv_v_gs
+                        kv_bufs = [
+                            g.alloc((mb, c.n_kv_heads, 128, k_rb), np.uint8, zero=False),
+                            g.alloc((mb, c.n_kv_heads, ng_k, c.head_dim), np.uint32, zero=False),
+                            g.alloc((mb, c.n_kv_heads, 128, v_rb), np.uint8, zero=False),
+                            g.alloc((mb, c.n_kv_heads, 128, ng_v), np.uint32, zero=False),
+                        ]
+                    else:
+                        r = self.kv_rank
+                        sp = self.kv_sp_max
+                        kv_bufs = [
+                            g.alloc((mb, c.n_kv_heads, r, 128), np.int8, zero=False),
+                            g.alloc((mb, c.n_kv_heads, r, c.head_dim), np.int8, zero=False),
+                            g.alloc((mb, c.n_kv_heads, r), np.float32, zero=False),
+                            g.alloc((mb, c.n_kv_heads, 128), np.uint8, zero=False) if sp > 0 else None,
+                            g.alloc((mb, c.n_kv_heads, sp), np.uint16, zero=False) if sp > 0 else None,
+                            g.alloc((mb, c.n_kv_heads), np.int8, zero=False) if sp > 0 else None,
+                            g.alloc((mb, c.n_kv_heads, r, 128), np.int8, zero=False),
+                            g.alloc((mb, c.n_kv_heads, r, c.head_dim), np.int8, zero=False),
+                            g.alloc((mb, c.n_kv_heads, r), np.float32, zero=False),
+                            g.alloc((mb, c.n_kv_heads, 128), np.uint8, zero=False) if sp > 0 else None,
+                            g.alloc((mb, c.n_kv_heads, sp), np.uint16, zero=False) if sp > 0 else None,
+                            g.alloc((mb, c.n_kv_heads), np.int8, zero=False) if sp > 0 else None,
+                        ]
                 hs_buf: GpuBuffer | None = None
                 hs_n = 0
                 if isinstance(wg.weight, PackedSplitLatticeV2Weight) and isinstance(wu.weight, PackedSplitLatticeV2Weight):
@@ -895,7 +989,8 @@ class HfInferenceEngine:
                     norm1_w=g.from_numpy(reader.get_f32(f"{p}.input_layernorm.weight"), np.float32),
                     norm2_w=g.from_numpy(reader.get_f32(f"{p}.post_attention_layernorm.weight"), np.float32),
                     wq=wq, wk=wk, wv=wv, wo=wo, w_gate=wg, w_up=wu, w_down=wd,
-                    k_cache=kc, v_cache=vc, hot_swiglu_rows=hs_buf, n_hot_swiglu_rows=hs_n,
+                    k_cache=kc, v_cache=vc, k_tail=k_tail, v_tail=v_tail, kv_bufs=kv_bufs,
+                    hot_swiglu_rows=hs_buf, n_hot_swiglu_rows=hs_n,
                 ))
 
         self.load_seconds = time.perf_counter() - t0
@@ -1008,11 +1103,18 @@ class HfInferenceEngine:
             "gpu_gqa_decode_split_s1_indirect",
             "gpu_gqa_decode_split_s2_indirect",
             "gpu_argmax_and_advance",
+            "gpu_rope_half_kv_write_sinktail_gqa_indirect",
+            "gpu_gqa_decode_split_s1_kivi_indirect",
+            "gpu_kv_kivi_retire",
+            "gpu_gqa_decode_split_s1_factored_indirect",
+            "gpu_kv_factored_retire",
         )
-        fn_arr = (ctypes.c_void_p * 26)(*(g.fns[nm].value for nm in fn_names))
-        dims_arr = (ctypes.c_int32 * 9)(
+        fn_arr = (ctypes.c_void_p * 31)(*(g.fns[nm].value for nm in fn_names))
+        dims_arr = (ctypes.c_int32 * 16)(
             c.n_layers, c.dim, c.hidden_dim, c.n_heads, c.n_kv_heads, c.head_dim,
             c.vocab_size, self.max_seq_len, self.num_kv_splits,
+            self.kv_mode_id, self.kv_k_bits, self.kv_k_gs, self.kv_v_bits, self.kv_v_gs,
+            self.kv_rank, self.kv_sp_max,
         )
         ptrs_arr = (ctypes.c_uint64 * 18)(
             self.norm_f_w.ptr.value,
@@ -1028,11 +1130,15 @@ class HfInferenceEngine:
         lm_desc = self.lm_head.to_c_desc()
         lay_arr = (_CHfLayerDesc * c.n_layers)()
         for i, lay in enumerate(self.layers):
+            kp_arr = (ctypes.c_uint64 * 12)(*([b.ptr.value if b is not None else 0 for b in lay.kv_bufs] + [0] * (12 - len(lay.kv_bufs))))
             lay_arr[i] = _CHfLayerDesc(
                 lay.norm1_w.ptr.value, lay.norm2_w.ptr.value,
                 lay.wq.to_c_desc(), lay.wk.to_c_desc(), lay.wv.to_c_desc(), lay.wo.to_c_desc(),
                 lay.w_gate.to_c_desc(), lay.w_up.to_c_desc(), lay.w_down.to_c_desc(),
                 lay.k_cache.ptr.value, lay.v_cache.ptr.value,
+                lay.k_tail.ptr.value if lay.k_tail is not None else 0,
+                lay.v_tail.ptr.value if lay.v_tail is not None else 0,
+                kp_arr,
                 lay.hot_swiglu_rows.ptr.value if lay.hot_swiglu_rows is not None else 0,
                 lay.n_hot_swiglu_rows, 0,
             )
@@ -1142,6 +1248,13 @@ class HfInferenceEngine:
         if lin.bias is not None:
             g.add_bias_rows(y_f32, lin.bias, T, lin.M)
 
+    def _next_prefill_step(self, pos: int, remaining: int) -> int:
+        if self.kv_mode_id == 0:
+            return min(remaining, self.prefill_chunk)
+        if pos < 4:
+            return min(remaining, 4 - pos, self.prefill_chunk)
+        return min(remaining, 128 - ((pos - 4) & 127), self.prefill_chunk)
+
     def _forward_chunk_hidden(self, chunk_ids: np.ndarray, start_pos: int, pb: dict[str, GpuBuffer]) -> GpuBuffer:
         g = self.gpu
         c = self.cfg
@@ -1150,19 +1263,51 @@ class HfInferenceEngine:
         if rc != 0:
             raise RuntimeError(f"cuMemcpyHtoD_v2 failed: {rc}")
         self._embed_batched(pb["toks"], pb["x"], T)
+        do_retire = self.kv_mode_id > 0 and start_pos >= 4 and (((start_pos - 4 + T) & 127) == 0)
+        last_pos = start_pos + T - 1
         for lay in self.layers:
             g.rmsnorm_fwd(pb["x"], lay.norm1_w, pb["h"], pb["inv_rms"], T, c.dim, c.rms_norm_eps)
             self._linear_batched(lay.wq, pb["h"], pb["q"], T, pb, accum=0)
             self._linear_batched(lay.wk, pb["h"], pb["k"], T, pb, accum=0)
             self._linear_batched(lay.wv, pb["h"], pb["v"], T, pb, accum=0)
-            g.rope_half_kv_write_gqa(
-                pb["q"], pb["k"], pb["v"], lay.k_cache, lay.v_cache,
-                self.cos_tab, self.sin_tab, T, start_pos, c.n_heads, c.n_kv_heads, c.head_dim, self.max_seq_len,
-            )
-            g.gqa_causal_attn_fwd_bf16kv(
-                pb["q"], lay.k_cache, lay.v_cache, pb["attn"],
-                T, start_pos, c.n_heads, c.n_kv_heads, c.head_dim, self.max_seq_len,
-            )
+            if self.kv_mode_id == 0:
+                g.rope_half_kv_write_gqa(
+                    pb["q"], pb["k"], pb["v"], lay.k_cache, lay.v_cache,
+                    self.cos_tab, self.sin_tab, T, start_pos, c.n_heads, c.n_kv_heads, c.head_dim, self.max_seq_len,
+                )
+                g.gqa_causal_attn_fwd_bf16kv(
+                    pb["q"], lay.k_cache, lay.v_cache, pb["attn"],
+                    T, start_pos, c.n_heads, c.n_kv_heads, c.head_dim, self.max_seq_len,
+                )
+            else:
+                assert lay.k_tail is not None and lay.v_tail is not None
+                g.rope_half_kv_write_sinktail_gqa(
+                    pb["q"], pb["k"], pb["v"], lay.k_cache, lay.v_cache, lay.k_tail, lay.v_tail,
+                    self.cos_tab, self.sin_tab, T, start_pos, c.n_heads, c.n_kv_heads, c.head_dim, self.max_seq_len,
+                )
+                if self.kv_mode_id == 1:
+                    kd, km, vd, vm = lay.kv_bufs[0], lay.kv_bufs[1], lay.kv_bufs[2], lay.kv_bufs[3]
+                    assert kd is not None and km is not None and vd is not None and vm is not None
+                    g.gqa_prefill_kv_kivi(
+                        pb["q"], lay.k_cache, lay.v_cache, lay.k_tail, lay.v_tail, kd, km, vd, vm, pb["attn"],
+                        T, start_pos, c.n_heads, c.n_kv_heads, c.head_dim,
+                        self.kv_k_bits, self.kv_k_gs, self.kv_v_bits, self.kv_v_gs,
+                    )
+                    if do_retire:
+                        g.kv_kivi_retire(
+                            lay.k_tail, lay.v_tail, kd, km, vd, vm, last_pos, c.n_kv_heads, c.head_dim,
+                            self.kv_k_bits, self.kv_k_gs, self.kv_v_bits, self.kv_v_gs, self.kv_max_blocks,
+                        )
+                else:
+                    g.gqa_prefill_kv_factored(
+                        pb["q"], lay.k_cache, lay.v_cache, lay.k_tail, lay.v_tail, lay.kv_bufs, pb["attn"],
+                        T, start_pos, c.n_heads, c.n_kv_heads, c.head_dim, self.kv_rank, self.kv_sp_max,
+                    )
+                    if do_retire:
+                        g.kv_factored_retire(
+                            lay.k_tail, lay.v_tail, lay.kv_bufs, last_pos, c.n_kv_heads, c.head_dim,
+                            self.kv_rank, self.kv_sp_max, self.kv_max_blocks,
+                        )
             self._linear_batched(lay.wo, pb["attn"], pb["x"], T, pb, accum=1)
             g.rmsnorm_fwd(pb["x"], lay.norm2_w, pb["h"], pb["inv_rms"], T, c.dim, c.rms_norm_eps)
             self._linear_batched(lay.w_gate, pb["h"], pb["gate"], T, pb, accum=0)
@@ -1186,11 +1331,14 @@ class HfInferenceEngine:
         pb = self._ensure_prefill_bufs()
         pos = self.cur_pos
         last_T = 0
-        for s in range(0, n, self.prefill_chunk):
-            ch = ids[s : s + self.prefill_chunk]
+        s = 0
+        while s < n:
+            step = self._next_prefill_step(pos, n - s)
+            ch = ids[s : s + step]
             self._forward_chunk_hidden(ch, pos, pb)
-            pos += int(ch.size)
-            last_T = int(ch.size)
+            pos += step
+            s += step
+            last_T = step
         self.cur_pos = pos
         if not return_last_logits:
             self.gpu.synchronize()
@@ -1281,9 +1429,10 @@ class HfInferenceEngine:
         nll_half = 0.0
         cnt_half = 0
         pos = 0
-        for s in range(0, n_inp, self.prefill_chunk):
-            e = min(n_inp, s + self.prefill_chunk)
-            Tc = e - s
+        s = 0
+        while s < n_inp:
+            Tc = self._next_prefill_step(pos, n_inp - s)
+            e = s + Tc
             self._forward_chunk_hidden(ids[s:e], pos, pb)
             for ls in range(0, Tc, self.lm_chunk):
                 le = min(Tc, ls + self.lm_chunk)
@@ -1304,6 +1453,7 @@ class HfInferenceEngine:
                     nll_half += float(np.sum(nll_host[h_mask], dtype=np.float64))
                     cnt_half += int(np.count_nonzero(h_mask))
             pos += Tc
+            s += Tc
         self.cur_pos = pos
         self._sample_vram()
         return nll_all, cnt_all, nll_half, cnt_half
@@ -1322,10 +1472,10 @@ class HfInferenceEngine:
         total_nll = 0.0
         total_cnt = 0
         pos = 0
-        # Prepare a lightweight GpuBuffer view helper for slicing rows of pb["h"]
-        for s in range(0, n_inp, self.prefill_chunk):
-            e = min(n_inp, s + self.prefill_chunk)
-            Tc = e - s
+        s = 0
+        while s < n_inp:
+            Tc = self._next_prefill_step(pos, n_inp - s)
+            e = s + Tc
             self._forward_chunk_hidden(ids[s:e], pos, pb)
             # Score only positions t in [s, e) where target index (t + 1) >= score_start
             for ls in range(0, Tc, self.lm_chunk):
@@ -1351,6 +1501,7 @@ class HfInferenceEngine:
                 total_nll += float(np.sum(nll_host, dtype=np.float64))
                 total_cnt += valid_n
             pos += Tc
+            s += Tc
         self.cur_pos = pos
         self._sample_vram()
         return total_nll, total_cnt
@@ -1362,13 +1513,15 @@ class HfInferenceEngine:
         emb_b = self.tok_emb.nbytes + self.norm_f_w.nbytes
         head_b = 0 if self.embed_tied_with_head else self.lm_head.nbytes
         total_w_b = block_b + emb_b + head_b
-        kv_b = sum(lay.k_cache.nbytes + lay.v_cache.nbytes for lay in self.layers)
+        kv_b = sum(lay.kv_bytes for lay in self.layers)
+        kv_equiv_b = 2 * self.cfg.n_layers * self.cfg.n_kv_heads * self.max_seq_len * self.cfg.head_dim * 2
         k_nnz = sum(lay.k_nnz_total for lay in self.layers)
         eff_block_bpw = (8.0 * block_b) / max(1, self.block_params)
         return {
             "mode": self.mode,
             "embed_mode": self.embed_mode,
             "head_mode": self.head_mode,
+            "kv_mode": self.kv_mode,
             "group_size": self.group_size if self.mode in ("grouped_int4", "sl_v2_int4", "sl_v2_int3", "sl_v2_int2") else 0,
             "asymmetric": self.asymmetric if self.mode in ("grouped_int4", "sl_v2_int2") else False,
             "deadzone": self.deadzone if self.mode == "split_lattice_int4" else 0.0,
@@ -1383,7 +1536,10 @@ class HfInferenceEngine:
             "embed_and_norm_mib": round(emb_b / mib, 2),
             "lm_head_extra_mib": round(head_b / mib, 2),
             "total_weights_mib": round(total_w_b / mib, 2),
+            "kv_cache_mib": round(kv_b / mib, 2),
             "kv_cache_bf16_mib": round(kv_b / mib, 2),
+            "kv_cache_bf16_equiv_mib": round(kv_equiv_b / mib, 2),
+            "kv_compression_ratio": round(kv_equiv_b / max(1, kv_b), 3),
             "peak_live_buffers_mib": round(self.gpu.peak_live_bytes / mib, 2),
             "cumem_delta_after_load_mib": round((self.vram_after_load_bytes - self.vram_before_load_bytes) / mib, 2),
             "cumem_delta_peak_mib": round((self.vram_peak_bytes - self.vram_before_load_bytes) / mib, 2),
@@ -1440,6 +1596,13 @@ class HfInferenceEngine:
                 _free_lin(lin)
             lay.k_cache.free()
             lay.v_cache.free()
+            if lay.k_tail is not None:
+                lay.k_tail.free()
+            if lay.v_tail is not None:
+                lay.v_tail.free()
+            for kb in lay.kv_bufs:
+                if kb is not None:
+                    kb.free()
             if lay.hot_swiglu_rows is not None:
                 lay.hot_swiglu_rows.free()
         if getattr(self, "_hot_gu", None) is not None:

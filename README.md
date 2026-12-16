@@ -19,13 +19,14 @@
 4. **Native ATG AI Stack (`src/torus/nn.py`, `src/torus/infer.py`, `src/torus/data.py`, `src/torus/repl.py`)**:
    - Unified CPU/GPU reverse-mode autodiff engine (`Tensor`, `TorusTransformerLM`, Pre-RMSNorm, QK-Norm, RoPE, SwiGLU, FlashAttention-2, on-device `AdamW` with NaN guard and `WSD`/`cosine` LR schedules).
    - `SplitLatticeLinear`: native $Y = Z_{\text{int}b} + 2^q K + L$ quantization-aware STE training with hysteresis refresh and adaptive deadzone calibration.
-   - `TwoErrorKVCache` & `CausalBlockKVCompressor`: strictly causal block-wise low-rank + sparse $2^q K$ KV-cache distortion/bitrate evaluation (no future-token subspace leakage). *Note:* `TorusInferenceEngine.compress_kv_prefix()` currently reconstructs compressed prefixes back into full-size FP32 KV-cache buffers to measure simulated quality; a true VRAM-resident factored KV-cache kernel is on the roadmap.
+   - `TwoErrorKVCache` & `CausalBlockKVCompressor`: strictly causal block-wise low-rank + sparse $2^q K$ KV-cache distortion/bitrate evaluation (no future-token subspace leakage). *Note:* The legacy `TorusInferenceEngine.compress_kv_prefix()` helper reconstructs compressed prefixes back into full-size FP32 buffers for simulated quality evaluation; for true VRAM-resident GPU KV-cache compression, use `HfInferenceEngine(kv_mode=...)` (below).
    - `AppendixBBatchCurator`: online $O(sr^2)$ geometric matroid batch diversity curator (`basis_atg.tor`).
    - `save_erasure_coded_checkpoint_chunked` / `recover_erasure_coded_checkpoint_chunked`: Appendix A Lemma A.4 $\mathbb{F}_{251}$ fault-tolerant checkpointing (tolerates arbitrary 2/6 shard destruction with bit-exact recovery).
 
 5. **Pretrained HuggingFace / GQA Inference Engine (`src/torus/hf_loader.py`, `src/torus/hf_infer.py`, `runtime/torus_hf_decode.c`, `runtime/torus_quant.c`)**:
    - Pure-Python `mmap` streaming single/sharded `.safetensors` loader (`BF16`/`F16`/`F32`, zero PyTorch or `safetensors` package) + self-contained L1-resident OpenMP C11 quantizer (`torus_quant.c`).
-   - Vectorized `sm_120` decode kernels (`78` kernels total, `0` `.local` register spills across all `76` non-legacy kernels) with 2-stage Split-KV GQA attention, IEEE FP16-scale `grouped_int4` (`uint64_t` / `ld.global.nc.v4.b32`), plane-split `q6_0` (`6.50 bpw`) / `q8_0` embeddings & LM head, and a static C/CUDA-Graph decode driver (`torus_hf_decode.c`).
+   - Vectorized `sm_120` decode kernels (`86` kernels total, `0` `.local` register spills across all `84` non-legacy kernels) with 2-stage Split-KV GQA attention, IEEE FP16-scale `grouped_int4` (`uint64_t` / `ld.global.nc.v4.b32`), plane-split `q6_0` (`6.50 bpw`) / `q8_0` embeddings & LM head, and a static C/CUDA-Graph decode driver (`torus_hf_decode.c`).
+   - **True VRAM-Resident Compressed KV-Cache (`kv_mode`):** Allocates only a 4-token exact BF16 attention sink (`S=4`), a 128-token active BF16 tail (`B=128`), and compressed retired blocks — **zero** dense `(H_kv, max_T, Dh)` allocation when `kv_mode != "bf16"`. Supports on-GPU (zero CPU round-trip) **KIVI** (`kivi_int4`, `kivi_4_2`, `kivi_int2` with `kv_k_gs`/`kv_v_gs ∈ {32, 64, 128}`, packed `(min_f16, scale_f16)` affine metadata so shifted `Qwen2.5` K biases remain accurate) and **Factored Split-Lattice** (`sl_kv_factored`, on-GPU 3-pass randomized subspace iteration + MGS in 32 KB static SMEM into rank-major `U_i8`/`V_i8` + FP32 `S` + exact 128-bin-histogram top-`sp_max` `u16k8` CSR residual), both with fused CUDA-Graph Split-KV Flash-Decoding and causal prefill kernels that never materialize a dense `(128, Dh)` block in global or shared memory.
    - **Split-Lattice v2 (`sl_v2_int4`, plane-split `sl_v2_int3`, `sl_v2_int2`):** Dense grouped base `Z` plus a 16-bit/entry 256-column tiled sparse dyadic tail `u16k8` (`(local_col8 << 8) | int8`, additive splitting for `|k| > 127`) and two-tier same-grid hot-tile scatter-add scheduling to eliminate massive-activation straggler-row stalls (`+69%` on `Qwen2.5-1.5B`, `254 → 430 tok/s`).
    - **Mixed-group, mixed-bit, and untied head support:** Per-projection `group_size_map` (`--group-map`, `g=16/32/64/128`), `outlier_pct_map` (`--k-map`), `bits_map` (`--bits-map`, e.g. `v=4,down=4` on top of 3-bit), and separate `--head-mode` for untied models (`Qwen2.5-7B/14B`, e.g. `grouped_int4` `tok_emb` + `q6_0` `lm_head`).
    - Isolated-process benchmark CLI (`benchmarks/bench_hf_quant.py`) reporting exact binary MiB (`block_weights_mib`, `total_weights_mib`, `peak_live_buffers_mib`), `cuMemGetInfo_v2` peak delta, full-window and `llama.cpp`-matched second-half perplexity, and sustained CUDA-Graph decode throughput.
@@ -207,6 +208,66 @@ To test whether sparse `u16k8` corrections still earn their storage and compute 
 
 - **Storage verdict:** Across a 10× span (`1.5B → 14B`), `slv2_mix_user_p10` consistently beats equal-budget mixed-group dense INT4 (`-0.0838` / `-0.0515` / `-0.0455` / `-0.0305` WT2; on `1.5B` unseen `C4`, `14.7552` vs `14.8953`, `-0.1401`), and on `1.5B` `slv2_mix_user_p17` (`935.7 MiB`, `8.5627`) beats `dense_all_g16` (`962.3 MiB`, `8.6243`) at `26.6 MiB` smaller. At `4.50 bpw`, `slv2_mix_wide_p125` (`885.3 MiB`, `8.6327`) also beats `imat Q4_0` (`888.4 MiB`, `8.7169`).
 - **Compute & `imatrix` verdict:** On `1.5B`, `imat Q4_0` (`8.7169`) beats our identical-format `grp_sym_g32` (`8.7637`) by `-0.0468` (iterative WLS rounding vs 6-point MSE grid), and nonlinear/asymmetric `imat IQ4_NL` / `Q4_K_M` retain the overall quality × speed Pareto lead (`slv2_mix_user_p17` matches `imat IQ4_NL` PPL within `0.000–0.024` across `1.5B–14B`, at `~4–6%` larger size and `~20–30%` slower decode, and trails `imat Q4_K_M` by `+0.037–0.067` PPL). Zeroing `K` on `gate/up` hurt (`8.6626` vs `8.5913` on `1.5B`), whereas mixed-bit `v/down=4b` at 3-bit (`slv2_34_vd_p15`) saved `-0.073` to `-0.137` WT2 (`-0.311` C4) and gained `+7–40 tok/s` over uniform 3-bit `sl_v2`.
+
+### Phase 3: True VRAM-Resident Compressed KV-Cache (`4K–64K`, RTX 5080 `sm_120`)
+
+Eliminating the legacy `infer.py:compress_kv_prefix()` simulated-memory caveat, `HfInferenceEngine` compresses every full 128-token block directly on GPU right after attention (inside the captured CUDA Graph during decode, gated on `((pos - 4) & 127) == 127` so incremental prefill and token-by-token decode share identical `0..pos` coverage):
+
+```bash
+python3 benchmarks/bench_hf_quant.py \
+  --model-dir /path/to/Qwen2.5-14B --tokens-npy wikitext2_test.npy \
+  --mode grouped_int4 --group-map q=32,k=32,v=16,o=32,gate=64,up=64,down=16 --mse-clip \
+  --embed-mode grouped_int4 --head-mode q6_0 --hess-npz hess_qwen14b_wt2train.npz \
+  --kv-mode kivi_4_2 --kv-k-gs 128 --kv-v-gs 32 --max-seq-len 32928 --num-kv-splits 64
+```
+
+- **On-GPU block retirement latency** (`B=128, Dh=128`, median over `40–80` synced batches; flat across `H_kv = 2 / 4 / 8` because all CTAs execute in parallel across RTX 5080's 84 SMs): KIVI takes **`30.9–38.8 µs`/block/layer** (`0.24–0.30 µs`/tok/layer — `1.09 ms` once per 128 tokens across all 28 layers on `7B`), whereas `sl_kv_factored` 3-pass scalar-FP32 `rsvd2` + MGS takes **`1,222–1,248 µs`** (`r=16, sp=0`), **`1,359–1,389 µs`** (`r=16, sp=328`), **`2,891–2,937 µs`** (`r=32, sp=0`), and **`3,500–3,577 µs`** (`r=32, sp=328`) per block/layer.
+- **Actual VRAM & Batch-1 CUDA-Graph Decode Throughput** (isolated subprocess per `(model, kv_mode, ctx)`, `max_seq_len = ctx + 160`, `grouped_int4` `mix_user` weights, `kivi_4_2` uses `k_gs=128, v_gs=32`, `num_kv_splits=64`). *Protocol note:* `1.5B` (`4K–32K`) and `3B/7B` (`4K–8K`) run full real-token prefill; `3B/7B` (`16K–32K`) and `14B` (`16K–64K`) populate the full allocated KV buffers by prefilling `512` real tokens (3 retired blocks) and replicating them on GPU via `cuMemcpyDtoD_v2` (0 extra allocations) solely for VRAM and decode-throughput timing (all PPL and RULER benchmarks below use 100% full real-token prefill). This desktop RTX 5080 had `~1.62 GiB` in use prior to load (`~14.3 GiB` free); `99/101` completed runs (`104` total incl. `3` `bf16` OOMs) produced bit-identical greedy bursts across repeats (`7B sl_kv_r32_sp328` differed at `4K` and `8K` due to atomic sparse tie-breaking / `red.add.f32` accumulation order).
+
+| Model @ Ctx | KV Mode | KV MiB (Ratio) | PkLive MiB | ΔVRAM MiB (`cuMemGetInfo`) | Decode `tok/s` |
+| --- | --- | ---: | ---: | ---: | ---: |
+| **1.5B @ 32K** | `bf16` | `900.4 (1.00×)` | `1,951.2` | `2,215.2` | `259.6` |
+| 1.5B @ 32K | `kivi_int4` (`g=128`) | `243.5 (3.70×)` | `1,294.3` | `1,659.5` | `180.7` |
+| 1.5B @ 32K | `kivi_4_2` (`128/32`) | `208.2 (4.33×)` | `1,259.1` | `1,563.4` | `181.3` |
+| 1.5B @ 32K | `kivi_int2_g32` (`g=32`) | `172.9 (5.21×)` | `1,223.8` | `1,534.0` | `172.9` |
+| 1.5B @ 32K | `sl_kv_r16_sp328` | `139.9 (6.44×)` | `1,190.7` | `1,467.2` | `226.2` |
+| **3B @ 32K** | `bf16` | `1,157.6 (1.00×)` | `3,075.8` | `3,366.0` | `128.7` |
+| 3B @ 32K | `kivi_int4` | `313.0 (3.70×)` | `2,231.2` | `2,588.2` | `128.1` |
+| 3B @ 32K | `kivi_int2` (`g=128`) | `167.9 (6.89×)` | `2,086.1` | `2,428.0` | `129.9` |
+| 3B @ 32K | `sl_kv_r16_sp328` | `179.8 (6.44×)` | `2,098.0` | `2,268.0` | **`133.0`** |
+| **7B @ 32K** | `bf16` | `1,800.8 (1.00×)` | `6,289.6` | `6,824.0` | `102.3` |
+| 7B @ 32K | `kivi_int4` | `486.9 (3.70×)` | `4,975.8` | `5,508.0` | `88.8` |
+| 7B @ 32K | `kivi_4_2` | `416.4 (4.33×)` | `4,905.2` | `5,450.0` | `88.3` |
+| 7B @ 32K | `kivi_int2_g32` | `345.8 (5.21×)` | `4,834.7` | `5,480.0` | `86.4` |
+| 7B @ 32K | `kivi_int2` (`g=128`) | `261.2 (6.89×)` | `4,750.1` | `5,236.0` | `90.1` |
+| 7B @ 32K | `sl_kv_r16_sp328` | `279.8 (6.44×)` | `4,768.6` | `5,418.0` | `99.2` |
+| **14B @ 16K** | `bf16` | `3,102.0 (1.00×)` | `11,515.6` | `12,262.0` | `59.4` |
+| 14B @ 16K | `kivi_int4` / `sl_kv_r16_sp328` | `853.5 (3.63×)` / `495.6 (6.26×)` | `9,267.1` / `8,909.2` | `10,026.0` / `9,863.9` | `55.5` / `58.6` |
+| **14B @ 32K** | `bf16` | **OOM** (`CUDA error 2`) | — | — | — |
+| 14B @ 32K | `kivi_int4` / `kivi_4_2` / `sl_kv_r16` | `1,669.5` / `1,427.6` / `959.2` | `10,091` / `9,849` / `9,381` | `10,875` / `10,798` / `10,380` | `41.2` / `40.8` / **`44.7`** |
+| **14B @ 48K** | `bf16` | **OOM** (`CUDA error 2`) | — | — | — |
+| 14B @ 48K | `kivi_int4` / `kivi_4_2` / `sl_kv_r16` | `2,485.5` / `2,123.6` / `1,422.8` | `10,915` / `10,553` / `9,853` | `11,798` / `11,466` / `10,806` | `32.8` / `32.5` / **`38.5`** |
+| **14B @ 64K** | `bf16` | **OOM** (`CUDA error 2`) | — | — | — |
+| 14B @ 64K | `kivi_int4` (`3.73×`) | `3,301.5 (3.73×)` | `11,739.3` | `12,713.2` | `27.2` |
+| 14B @ 64K | `kivi_4_2` (`4.37×`) | `2,819.6 (4.37×)` | `11,257.5` | `12,298.4` | `26.7` |
+| 14B @ 64K | `kivi_int2_g32` (`5.27×`) | `2,337.8 (5.27×)` | `10,775.6` | `11,742.2` | `26.0` |
+| 14B @ 64K | `sl_kv_r16_sp328` (`6.53×`) | `1,886.4 (6.53×)` | `10,324.2` | `11,462.1` | **`31.4`** |
+
+*(On `1.5B` at `4K/8K/16K/32K`, full real-token prefill took `1.50 / 4.70 / 16.31 / 60.58 s` for `bf16`, `1.65 / 4.96 / 17.12 / 63.14 s` for `kivi_int4`, `2.88 / 7.76 / 23.42 / 79.06 s` for `sl_kv_r16_sp328`, and `5.46 / 14.35 / 42.00 / 136.18 s` for `sl_kv_r32_sp328`; quadratic scaling reflects scalar-FP32 GQA prefill attention rather than Tensor Core FlashAttention-2.)*
+
+- **Long-Context WikiText-2 PPL & RULER-Style S-NIAH** (100% live GPU-resident KV kernels, zero simulation). PPL reports second-half `llama.cpp`-matched perplexity across `32,768` tokens (`4K×8`, `8K×4`, `16K×2`) on `1.5B` (`bf16` weights, isolating pure KV loss) and `7B` (`grouped_int4` `mix_user` weights). S-NIAH embeds a random 6-digit passkey inside **diverse non-repeating `C4` validation prose** across 5 depths (`10/30/50/70/90%`; `10` trials at `4K`, `5` each at `8K/16K/32K`, exact greedy match):
+
+| KV Mode | `1.5B` (`bf16` w) `4K / 8K / 16K` PPL (½) | `7B` (`int4` w) `4K / 8K / 16K` PPL (½) | `7B` S-NIAH `4K / 8K / 16K / 32K` |
+| --- | --- | --- | --- |
+| `bf16` (`1.00×`) | `8.0681 / 7.5855 / 6.5851` | `6.1555 / 5.7869 / 5.2813` | `10/10 · 5/5 · 5/5 · 5/5` (`100%`) |
+| `kivi_int4` (`g=128`, `3.3–3.7×`) | **`8.0941 / 7.6092 / 6.6085`** | **`6.1680 / 5.8002 / 5.2899`** | **`10/10 · 5/5 · 5/5 · 5/5` (`100%`)** |
+| `kivi_4_2` (`128/32`, `3.8–4.3×`) | `8.1654 / 7.6696 / 6.6602` | `6.1904 / 5.8286 / 5.3152` | **`10/10 · 5/5 · 5/5 · 5/5` (`100%`)** |
+| `kivi_int2_g32` (`g=32`, `4.5–5.2×`) | `8.5333 / 8.0636 / 7.0277` | `6.3721 / 6.0606 / 5.5140` | **`10/10 · 5/5 · 5/5 · 5/5` (`100%`)** |
+| `kivi_int2` (`g=128`, `5.7–6.9×`) | `9.3328 / 8.9482 / 7.9852` | `6.6613 / 6.4407 / 5.8215` | `10/10 · 5/5 · 5/5 · —` (`100%` ≤16K) |
+| `sl_kv_r16_sp328` (`5.4–6.5×`) | `9.7551 / 9.2707 / 8.2438` | `6.8314 / 6.4357 / 6.3191` | `8/10 · 3/5 · 5/5 · 3/5` (`76%`) |
+| `sl_kv_r32_sp328` (`3.2–3.5×`) | `8.5026 / 7.9950 / 6.9231` | `6.3213 / 5.9420 / 5.7885` | `10/10 · 4/5 · 5/5 · —` (`95%` ≤16K) |
+
+- **Phase 2b vs. Phase 3 Verdict (Weights vs. KV-Cache):** On **weights**, Hessian-guided sparse `u16k8` beats finer grouping (`g=32 → 16`). On **KV-caches**, the opposite holds for accuracy: once `S=4` sink + `B=128` active tail + `(min_f16, scale_f16)` affine metadata absorb `Qwen2.5`'s shifted K-channel biases, **KIVI strictly wins the accuracy × compression Pareto frontier** — `kivi_int4` stays within **`+0.009–0.013` PPL (`+0.16–0.23%`)** of `bf16` on `7B` with zero drift from `4K → 16K`, `kivi_4_2` within **`+0.64%`**, and even 2-bit `kivi_int2_g32` (`5.21×` smaller KV) achieves **`25/25 (100%)`** exact passkey recovery through `32K`. By contrast, **`sl_kv_factored` (`r=16`) leads on long-context decode speed among compressed modes at the longest contexts** (`+12–25%` faster than `kivi_int4` on `1.5B/7B @ 32K` and `14B @ 48K–64K`, reaching `31.4` vs `27.2 tok/s` on `14B @ 64K` and `133.0` vs `128.7 tok/s` beating `bf16` on `3B @ 32K`; note `3B @ 16K` still favored `kivi_int4` `182.1` vs `165.7 tok/s`) because zero-materialization attention computes `r=16` rank reductions and 1 block softmax instead of 128 per-token online softmaxes (where KIVI is ALU/shuffle-bound once KV fits in RTX 5080's 64 MB L2 cache across 5:1–8:1 GQA heads). Its trade-off is steeper PPL loss, `~36×` slower online retirement (`1.38 ms` vs `38.8 µs`/block/layer), and 1–2 digit blur/transposition on exact-copy retrieval (every S-NIAH miss still located the needle, e.g. `509334 → 50934`, `953899 → 959899`, because `K` is strongly low-rank at `93.1%` energy for `r=16` while `V` is only `71.4%`).
 
 ---
 

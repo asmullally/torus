@@ -208,6 +208,14 @@ class TorusGpuBackend:
         "gpu_embed_tok_q6_0",
         "gpu_q6_0_gemv_f32",
         "gpu_q6_0_dequant_bf16",
+        "gpu_rope_half_kv_write_sinktail_gqa",
+        "gpu_rope_half_kv_write_sinktail_gqa_indirect",
+        "gpu_kv_kivi_retire",
+        "gpu_kv_factored_retire",
+        "gpu_gqa_decode_split_s1_kivi_indirect",
+        "gpu_gqa_decode_split_s1_factored_indirect",
+        "gpu_gqa_prefill_kv_kivi",
+        "gpu_gqa_prefill_kv_factored",
     )
 
     def _err_str(self, rc: int) -> str:
@@ -1166,6 +1174,81 @@ class TorusGpuBackend:
             "gpu_nll_from_logits_f32", (T, 1, 1), (256, 1, 1),
             [ctypes.c_uint64(logits.ptr.value), ctypes.c_uint64(targets.ptr.value),
              ctypes.c_uint64(nll_out.ptr.value), ctypes.c_int32(T), ctypes.c_int32(V)],
+        )
+
+    def rope_half_kv_write_sinktail_gqa(
+        self, Q: GpuBuffer, K: GpuBuffer, V: GpuBuffer,
+        K_sink: GpuBuffer, V_sink: GpuBuffer, K_tail: GpuBuffer, V_tail: GpuBuffer,
+        cos_tab: GpuBuffer, sin_tab: GpuBuffer,
+        T: int, start_pos: int, H: int, H_kv: int, Dh: int, max_T: int,
+    ) -> None:
+        self._launch(
+            "gpu_rope_half_kv_write_sinktail_gqa", (T, H, 1), (64, 1, 1),
+            [ctypes.c_uint64(Q.ptr.value), ctypes.c_uint64(K.ptr.value), ctypes.c_uint64(V.ptr.value),
+             ctypes.c_uint64(K_sink.ptr.value), ctypes.c_uint64(V_sink.ptr.value),
+             ctypes.c_uint64(K_tail.ptr.value), ctypes.c_uint64(V_tail.ptr.value),
+             ctypes.c_uint64(cos_tab.ptr.value), ctypes.c_uint64(sin_tab.ptr.value),
+             ctypes.c_int32(T), ctypes.c_int32(start_pos), ctypes.c_int32(H),
+             ctypes.c_int32(H_kv), ctypes.c_int32(Dh), ctypes.c_int32(max_T)],
+        )
+
+    def kv_kivi_retire(
+        self, K_tail: GpuBuffer, V_tail: GpuBuffer,
+        K_data: GpuBuffer, K_meta: GpuBuffer, V_data: GpuBuffer, V_meta: GpuBuffer,
+        direct_pos: int, H_kv: int, Dh: int, k_bits: int, k_gs: int, v_bits: int, v_gs: int, max_blocks: int,
+    ) -> None:
+        self._launch(
+            "gpu_kv_kivi_retire", (H_kv, 1, 1), (128, 1, 1),
+            [ctypes.c_uint64(K_tail.ptr.value), ctypes.c_uint64(V_tail.ptr.value),
+             ctypes.c_uint64(K_data.ptr.value), ctypes.c_uint64(K_meta.ptr.value),
+             ctypes.c_uint64(V_data.ptr.value), ctypes.c_uint64(V_meta.ptr.value),
+             ctypes.c_uint64(0), ctypes.c_int32(direct_pos), ctypes.c_int32(H_kv), ctypes.c_int32(Dh),
+             ctypes.c_int32(k_bits), ctypes.c_int32(k_gs), ctypes.c_int32(v_bits), ctypes.c_int32(v_gs),
+             ctypes.c_int32(max_blocks)],
+        )
+
+    def kv_factored_retire(
+        self, K_tail: GpuBuffer, V_tail: GpuBuffer,
+        kv_bufs: list[GpuBuffer | None], direct_pos: int, H_kv: int, Dh: int, r: int, sp_max: int, max_blocks: int,
+    ) -> None:
+        ptrs = [ctypes.c_uint64(b.ptr.value if b is not None else 0) for b in kv_bufs]
+        self._launch(
+            "gpu_kv_factored_retire", (H_kv, 2, 1), (128, 1, 1),
+            [ctypes.c_uint64(K_tail.ptr.value), ctypes.c_uint64(V_tail.ptr.value), *ptrs,
+             ctypes.c_uint64(0), ctypes.c_int32(direct_pos), ctypes.c_int32(H_kv), ctypes.c_int32(Dh),
+             ctypes.c_int32(r), ctypes.c_int32(sp_max), ctypes.c_int32(max_blocks)],
+        )
+
+    def gqa_prefill_kv_kivi(
+        self, Q: GpuBuffer, K_sink: GpuBuffer, V_sink: GpuBuffer, K_tail: GpuBuffer, V_tail: GpuBuffer,
+        K_data: GpuBuffer, K_meta: GpuBuffer, V_data: GpuBuffer, V_meta: GpuBuffer, O: GpuBuffer,
+        T_q: int, start_pos: int, H: int, H_kv: int, Dh: int, k_bits: int, k_gs: int, v_bits: int, v_gs: int,
+    ) -> None:
+        self._launch(
+            "gpu_gqa_prefill_kv_kivi", (_ceil_div(T_q, 4), H, 1), (128, 1, 1),
+            [ctypes.c_uint64(Q.ptr.value), ctypes.c_uint64(K_sink.ptr.value), ctypes.c_uint64(V_sink.ptr.value),
+             ctypes.c_uint64(K_tail.ptr.value), ctypes.c_uint64(V_tail.ptr.value),
+             ctypes.c_uint64(K_data.ptr.value), ctypes.c_uint64(K_meta.ptr.value),
+             ctypes.c_uint64(V_data.ptr.value), ctypes.c_uint64(V_meta.ptr.value),
+             ctypes.c_uint64(O.ptr.value), ctypes.c_int32(T_q), ctypes.c_int32(start_pos),
+             ctypes.c_int32(H), ctypes.c_int32(H_kv), ctypes.c_int32(Dh),
+             ctypes.c_int32(k_bits), ctypes.c_int32(k_gs), ctypes.c_int32(v_bits), ctypes.c_int32(v_gs),
+             ctypes.c_float(float(Dh) ** -0.5)],
+        )
+
+    def gqa_prefill_kv_factored(
+        self, Q: GpuBuffer, K_sink: GpuBuffer, V_sink: GpuBuffer, K_tail: GpuBuffer, V_tail: GpuBuffer,
+        kv_bufs: list[GpuBuffer | None], O: GpuBuffer,
+        T_q: int, start_pos: int, H: int, H_kv: int, Dh: int, r: int, sp_max: int,
+    ) -> None:
+        ptrs = [ctypes.c_uint64(b.ptr.value if b is not None else 0) for b in kv_bufs]
+        self._launch(
+            "gpu_gqa_prefill_kv_factored", (_ceil_div(T_q, 4), H, 1), (128, 1, 1),
+            [ctypes.c_uint64(Q.ptr.value), ctypes.c_uint64(K_sink.ptr.value), ctypes.c_uint64(V_sink.ptr.value),
+             ctypes.c_uint64(K_tail.ptr.value), ctypes.c_uint64(V_tail.ptr.value), *ptrs,
+             ctypes.c_uint64(O.ptr.value), ctypes.c_int32(T_q), ctypes.c_int32(start_pos),
+             ctypes.c_int32(H), ctypes.c_int32(H_kv), ctypes.c_int32(Dh),
+             ctypes.c_int32(r), ctypes.c_int32(sp_max), ctypes.c_float(float(Dh) ** -0.5)],
         )
 
 

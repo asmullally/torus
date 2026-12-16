@@ -163,6 +163,12 @@ def main() -> int:
     ap.add_argument("--group-map", type=str, default=None, help="Comma-separated proj=int, e.g. q=32,k=32,v=16,o=32,gate=64,up=64,down=16")
     ap.add_argument("--k-map", type=str, default=None, help="Comma-separated proj=float outlier fractions, e.g. v=0.02,down=0.025,gate=0,up=0")
     ap.add_argument("--bits-map", type=str, default=None, help="Comma-separated proj=int bit-widths for sl_v2, e.g. v=4,down=4,gate=3,up=3")
+    ap.add_argument("--kv-mode", choices=("bf16", "kivi_int4", "kivi_4_2", "kivi_int2", "sl_kv_factored"), default="bf16")
+    ap.add_argument("--kv-k-gs", type=int, default=None)
+    ap.add_argument("--kv-v-gs", type=int, default=None)
+    ap.add_argument("--kv-rank", type=int, default=16)
+    ap.add_argument("--kv-sp-max", type=int, default=328)
+    ap.add_argument("--num-kv-splits", type=int, default=32)
     ap.add_argument("--max-seq-len", type=int, default=2560)
     ap.add_argument("--window", type=int, default=2048)
     ap.add_argument("--stride", type=int, default=2048)
@@ -203,6 +209,12 @@ def main() -> int:
         group_size_map=_parse_map(args.group_map, int),
         outlier_pct_map=_parse_map(args.k_map, float),
         bits_map=_parse_map(args.bits_map, int),
+        kv_mode=args.kv_mode,
+        kv_k_gs=args.kv_k_gs,
+        kv_v_gs=args.kv_v_gs,
+        kv_rank=args.kv_rank,
+        kv_sp_max=args.kv_sp_max,
+        num_kv_splits=args.num_kv_splits,
     )
     try:
         # Optional logit parity check on first 128 tokens
@@ -229,7 +241,7 @@ def main() -> int:
 
         # Estimate effective GDDR7 memory bandwidth at plen=512 (bytes of weights + active KV read per token)
         c = eng.cfg
-        kv_read_512 = 2 * c.n_layers * c.n_kv_heads * (512 + 64) * c.head_dim * 2
+        kv_read_512 = (2 * c.n_layers * c.n_kv_heads * (512 + 64) * c.head_dim * 2) / max(1.0, float(mem.get("kv_compression_ratio", 1.0)))
         bytes_per_tok = mem["total_weights_mib"] * (1024.0 * 1024.0) + kv_read_512
         # If lm_head is quantized separately, tok_emb (445 MiB) is NOT fully read per decode step (only 1 row!)
         if not mem["embed_tied_with_head"]:
@@ -256,6 +268,11 @@ def main() -> int:
                 "group_size_map": dict(eng.group_size_map),
                 "outlier_pct_map": dict(eng.outlier_pct_map),
                 "bits_map": dict(eng.bits_map),
+                "kv_mode": eng.kv_mode,
+                "kv_k_gs": eng.kv_k_gs,
+                "kv_v_gs": eng.kv_v_gs,
+                "kv_rank": eng.kv_rank,
+                "kv_sp_max": eng.kv_sp_max,
                 "quantize_lm_head": args.quantize_lm_head,
                 "window": args.window,
                 "stride": args.stride,

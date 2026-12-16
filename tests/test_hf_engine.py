@@ -385,6 +385,162 @@ class TestHfInferenceGPU(unittest.TestCase):
             with self.assertRaises(ValueError):
                 HfInferenceEngine(p, mode="grouped_int4", group_size_map={"bad_proj": 32})
 
+    def test_vram_resident_kv_cache_modes_and_parity(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            # Build Dh=128 tiny Qwen2 (L=2, D=256, H=2, H_kv=1, Dh=128) with strong shifted K bias!
+            rng = np.random.default_rng(77)
+            cfg = {
+                "model_type": "qwen2", "num_hidden_layers": 2, "hidden_size": 256,
+                "intermediate_size": 512, "num_attention_heads": 2, "num_key_value_heads": 1,
+                "vocab_size": 320, "rms_norm_eps": 1e-6, "rope_theta": 1000000.0,
+                "tie_word_embeddings": True,
+            }
+            (p / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+            raw: dict[str, tuple[str, np.ndarray]] = {}
+            def _a(nm: str, sh: tuple[int, ...], sc: float = 0.04, shift: float = 0.0) -> None:
+                raw[nm] = ("BF16", f32_to_bf16(rng.normal(shift, sc, size=sh).astype(np.float32)))
+            _a("model.embed_tokens.weight", (320, 256), 0.1)
+            raw["model.norm.weight"] = ("BF16", f32_to_bf16(np.ones((256,), dtype=np.float32)))
+            for i in range(2):
+                pr = f"model.layers.{i}"
+                raw[f"{pr}.input_layernorm.weight"] = ("BF16", f32_to_bf16(np.ones((256,), dtype=np.float32)))
+                raw[f"{pr}.post_attention_layernorm.weight"] = ("BF16", f32_to_bf16(np.ones((256,), dtype=np.float32)))
+                _a(f"{pr}.self_attn.q_proj.weight", (256, 256))
+                _a(f"{pr}.self_attn.q_proj.bias", (256,), 0.05)
+                _a(f"{pr}.self_attn.k_proj.weight", (128, 256))
+                # Shifted +12.0 K bias on low-frequency RoPE dims mimics Qwen2.5 (verifies (scale, min)!)
+                kb = rng.normal(0.0, 0.25, size=(128,)).astype(np.float32)
+                kb[48:64] += 12.0
+                kb[112:128] -= 12.0
+                raw[f"{pr}.self_attn.k_proj.bias"] = ("BF16", f32_to_bf16(kb))
+                _a(f"{pr}.self_attn.v_proj.weight", (128, 256))
+                _a(f"{pr}.self_attn.v_proj.bias", (128,), 0.05)
+                _a(f"{pr}.self_attn.o_proj.weight", (256, 256))
+                _a(f"{pr}.mlp.gate_proj.weight", (512, 256))
+                _a(f"{pr}.mlp.up_proj.weight", (512, 256))
+                _a(f"{pr}.mlp.down_proj.weight", (256, 512))
+            _write_safetensors(p / "model.safetensors", raw)
+
+            # 290 tokens crosses pos=4 sink + 2 full 128-token block retirements (131, 259) + 30 active tail!
+            from torus.gpu import get_gpu
+            g = get_gpu()
+            ids = rng.integers(0, 320, size=(290,), dtype=np.int32)
+            g.reset_peak_memory()
+            eb = HfInferenceEngine(p, mode="bf16", kv_mode="bf16", max_seq_len=4096, prefill_chunk=128, lm_chunk=64)
+            try:
+                ref_lg = eb.prefill(ids, return_last_logits=True)
+                assert ref_lg is not None
+                mb_ref = eb.memory_breakdown()
+            finally:
+                eb.close()
+                del eb
+
+            for min_ratio, min_ref_cos, kw in (
+                (3.0, 0.995, {"kv_mode": "kivi_int4"}),
+                (2.8, 0.997, {"kv_mode": "kivi_int4", "kv_k_gs": 32, "kv_v_gs": 32}),
+                (3.8, 0.980, {"kv_mode": "kivi_4_2"}),
+                (5.7, 0.950, {"kv_mode": "kivi_int2"}),
+                (4.4, 0.975, {"kv_mode": "kivi_int2", "kv_k_gs": 32, "kv_v_gs": 32}),
+                (6.0, 0.935, {"kv_mode": "sl_kv_factored", "kv_rank": 16, "kv_sp_max": 0}),
+                (5.2, 0.940, {"kv_mode": "sl_kv_factored", "kv_rank": 16, "kv_sp_max": 328}),
+                (3.1, 0.970, {"kv_mode": "sl_kv_factored", "kv_rank": 32, "kv_sp_max": 328}),
+            ):
+                g.reset_peak_memory()
+                eq = HfInferenceEngine(p, mode="bf16", max_seq_len=4096, prefill_chunk=128, lm_chunk=64, **kw)
+                try:
+                    self.assertTrue(eq.using_cuda_graph, f"no CUDA graph for {kw}")
+                    # Incremental prefill spanning awkward non-aligned boundaries (3, 130, 157 = 290)
+                    eq.reset_cache()
+                    eq.prefill(ids[:3], return_last_logits=False)
+                    eq.prefill(ids[3:133], return_last_logits=False)
+                    lp = eq.prefill(ids[133:], return_last_logits=True)
+                    assert lp is not None
+                    mb = eq.memory_breakdown()
+                    self.assertGreaterEqual(mb["kv_compression_ratio"], min_ratio, f"{kw}: ratio={mb['kv_compression_ratio']}")
+                    self.assertLess(mb["peak_live_buffers_mib"], mb_ref["peak_live_buffers_mib"] - 2.0, f"{kw} did not shrink live VRAM: {mb['peak_live_buffers_mib']} vs {mb_ref['peak_live_buffers_mib']}")
+
+                    # Token-by-token CUDA-Graph decode (crossing pos=4, 131, 259 inside the captured graph!)
+                    eq.reset_cache()
+                    ld = None
+                    for t in ids:
+                        ld = eq.decode_step(int(t))
+                    assert ld is not None
+                    cos_pd = float(np.dot(lp, ld) / (np.linalg.norm(lp) * np.linalg.norm(ld) + 1e-12))
+                    cos_ref = float(np.dot(lp, ref_lg) / (np.linalg.norm(lp) * np.linalg.norm(ref_lg) + 1e-12))
+                    self.assertGreater(cos_pd, 0.995, f"prefill/decode mismatch {kw}: cos={cos_pd:.6f}")
+                    self.assertGreater(cos_ref, min_ref_cos, f"vs bf16 mismatch {kw}: cos={cos_ref:.6f}")
+
+                    # Also verify greedy burst matches decode_step
+                    eq.reset_cache()
+                    eq.prefill(ids[:-1], return_last_logits=False)
+                    burst = eq.decode_greedy_burst(int(ids[-1]), 6)
+                    eq.reset_cache()
+                    eq.prefill(ids[:-1], return_last_logits=False)
+                    cur = int(ids[-1])
+                    seq = []
+                    for _ in range(6):
+                        cur = int(np.argmax(eq.decode_step(cur)))
+                        seq.append(cur)
+                    self.assertEqual(burst, seq, f"burst mismatch {kw}")
+                finally:
+                    eq.close()
+                    del eq
+
+            # Direct on-GPU retirement kernel reconstruction checks (independent of softmax)
+            K_sh = f32_to_bf16(rng.normal(100.0, 0.5, size=(2, 128, 128)).astype(np.float32))
+            V_sh = f32_to_bf16(rng.normal(-2.0, 1.5, size=(2, 128, 128)).astype(np.float32))
+            K_ref = (K_sh.astype(np.uint32) << 16).view(np.float32)
+            d_kt = g.from_numpy(K_sh, np.uint16)
+            d_vt = g.from_numpy(V_sh, np.uint16)
+            dkd = g.alloc((2, 128, 64), np.uint8, zero=True)
+            dkm = g.alloc((2, 1, 128), np.uint32, zero=True)
+            dvd = g.alloc((2, 128, 64), np.uint8, zero=True)
+            dvm = g.alloc((2, 128, 1), np.uint32, zero=True)
+            g.kv_kivi_retire(d_kt, d_vt, dkd, dkm, dvd, dvm, 131, 2, 128, 4, 128, 4, 128, 1)
+            kd = dkd.to_numpy()
+            km = dkm.to_numpy()
+            kq = np.empty((2, 128, 128), np.float32)
+            kq[:, :, 0::2] = kd & 0xF
+            kq[:, :, 1::2] = kd >> 4
+            krec = kq * (km & 0xFFFF).astype(np.uint16).view(np.float16).astype(np.float32) + (km >> 16).astype(np.uint16).view(np.float16).astype(np.float32)
+            self.assertLess(float(np.linalg.norm(K_ref - krec) / np.linalg.norm(K_ref)), 0.001)
+
+            X_lr = np.matmul(rng.normal(0, 1, (2, 128, 12)).astype(np.float32), rng.normal(0, 1, (2, 12, 128)).astype(np.float32))
+            X_lr[:, 5, 17] += 40.0
+            X_lr[:, 91, 103] -= 35.0
+            X_bf = f32_to_bf16(X_lr)
+            X_ref = (X_bf.astype(np.uint32) << 16).view(np.float32)
+            d_xt = g.from_numpy(X_bf, np.uint16)
+            errs = {}
+            for r, sp in ((12, 0), (12, 8), (16, 0)):
+                bufs = [
+                    g.alloc((2, r, 128), np.int8, zero=True), g.alloc((2, r, 128), np.int8, zero=True), g.alloc((2, r), np.float32, zero=True),
+                    g.alloc((2, 128), np.uint8, zero=True), g.alloc((2, max(1, sp)), np.uint16, zero=True), g.alloc((2,), np.int8, zero=True),
+                    g.alloc((2, r, 128), np.int8, zero=True), g.alloc((2, r, 128), np.int8, zero=True), g.alloc((2, r), np.float32, zero=True),
+                    g.alloc((2, 128), np.uint8, zero=True), g.alloc((2, max(1, sp)), np.uint16, zero=True), g.alloc((2,), np.int8, zero=True),
+                ]
+                g.kv_factored_retire(d_xt, d_vt, bufs, 131, 2, 128, r, sp, 1)
+                rec = np.matmul(bufs[0].to_numpy().astype(np.float32).transpose(0, 2, 1), bufs[1].to_numpy().astype(np.float32) * bufs[2].to_numpy().reshape(2, r, 1))
+                if sp > 0:
+                    cnt, ent, qe = bufs[3].to_numpy(), bufs[4].to_numpy(), bufs[5].to_numpy()
+                    for h in range(2):
+                        off, qs = 0, 2.0 ** int(qe[h])
+                        for t in range(128):
+                            c_t = int(cnt[h, t])
+                            for j in range(c_t):
+                                e = int(ent[h, off + j])
+                                rec[h, t, e >> 8] += float(np.uint8(e & 0xFF).view(np.int8)) * qs
+                            off += c_t
+                        self.assertEqual(off, sp)
+                errs[(r, sp)] = (float(np.linalg.norm(X_ref - rec) / np.linalg.norm(X_ref)), float(np.max(np.abs(X_ref - rec))))
+                for b in bufs:
+                    b.free()
+            self.assertLess(errs[(12, 8)][1], errs[(12, 0)][1] * 0.25)
+            self.assertLess(errs[(16, 0)][0], 0.02)
+            for b in (d_kt, d_vt, dkd, dkm, dvd, dvm, d_xt):
+                b.free()
+
 
 if __name__ == "__main__":
     unittest.main()
